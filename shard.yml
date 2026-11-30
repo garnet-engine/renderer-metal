@@ -5,15 +5,21 @@ license: MIT
 description: Concrete Metal renderer for Garnet graphics
 dependencies:
   metal:
-    path: ../metal.cr
+    github: garnet-engine/metal.cr
+    branch: main
   garnet-graphics:
-    path: ../graphics
+    github: garnet-engine/graphics
+    branch: main
 development_dependencies:
   appkit:
-    path: ../appkit.cr
+    github: garnet-engine/appkit.cr
+    branch: main
   garnet-graphics-testing:
-    path: ../graphics-testing
+    github: garnet-engine/graphics-testing
+    branch: main
   garnet-renderer-gl:
-    path: ../renderer-gl
+    github: garnet-engine/renderer-gl
+    branch: main
   garnet-platform-glfw:
-    path: ../platform-glfw
+    github: garnet-engine/platform-glfw
+    branch: main
