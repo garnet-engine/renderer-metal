@@ -13,6 +13,9 @@ jobs:
   test:
     runs-on: macos-15
     timeout-minutes: 20
+    env:
+      LIBRARY_PATH: /opt/homebrew/lib
+      PKG_CONFIG_PATH: /opt/homebrew/opt/openssl@3/lib/pkgconfig:/opt/homebrew/lib/pkgconfig
     steps:
       - uses: actions/checkout@v4
 
@@ -21,7 +24,7 @@ jobs:
           crystal: 1.19.1
 
       - name: Install system dependencies
-        run: brew install glfw
+        run: brew install glfw sdl3
 
       - name: Configure access to private garnet-engine shards
         env:
@@ -35,4 +38,4 @@ jobs:
         run: shards install
 
       - name: Run specs
-        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
+        run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):src" crystal spec
