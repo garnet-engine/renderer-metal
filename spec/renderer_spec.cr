@@ -1,0 +1,286 @@
+require "spec"
+require "../src/garnet-renderer-metal"
+require "garnet-graphics-testing"
+
+alias G = Garnet::Graphics
+
+class CountedSource < Garnet::Content::Source
+  getter opens = 0
+  getter readers = [] of IO
+
+  def open : IO
+    @opens += 1
+    io = IO::Memory.new(Bytes[255, 0, 0, 128], false)
+    @readers << io
+    io
+  end
+end
+
+def pixel(image, x, y)
+  values = image.pixels.to_a
+  values[(y * image.width + x) * 4, 4]
+end
+
+describe Garnet::Metal::Renderer do
+  it "allocates mipmapped textures in the image's colour-space format" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      {G::ColorSpace::Linear, G::ColorSpace::SRGB}.each do |space|
+        texture = G::Texture.new(G::Image.new(300, 40, Bytes.new(300 * 40 * 4), color_space: space), mipmaps: true)
+        handle = renderer.prepare(texture).handle.handle
+        handle.mipmap_level_count.should eq(9)
+        handle.pixel_format.should eq(space.srgb? ? ::Metal::PixelFormat::RGBA8Unorm_sRGB : ::Metal::PixelFormat::RGBA8Unorm)
+      end
+      renderer.max_anisotropy.should eq(16)
+    ensure
+      renderer.close
+    end
+  end
+
+  it "uploads a StreamingTexture's latest published pixels once per revision" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      stream = G::StreamingTexture.new(1, 1, color_space: G::ColorSpace::Linear)
+      target = G::RenderTarget.new(4, 4)
+      stream.update(Bytes[255, 0, 0, 255])
+      first = renderer.render([G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(stream.region))], target)
+      pixel(renderer.readback(first), 2, 2).should eq([255_u8, 0_u8, 0_u8, 255_u8])
+      native = renderer.prepare(stream.texture)
+      native.stream_revision.should eq(stream.revision)
+      stream.write { |pixels| pixels.copy_from(Bytes[0, 255, 0, 255]) }
+      second = renderer.render([G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(stream.region))], target)
+      pixel(renderer.readback(second), 2, 2).should eq([0_u8, 255_u8, 0_u8, 255_u8])
+      renderer.prepare(stream.texture).should be(native)
+      renderer.cached_texture_count.should be > 0
+    ensure
+      renderer.close
+    end
+  end
+
+  it "prepares once, releases readers and retains native output across eviction" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      source = CountedSource.new
+      info = G::ImageInfo.new(1, 1, color_space: G::ColorSpace::Linear)
+      texture = G::Texture.new(G::TextureResource.new(info, source, G::RGBA8Decoder.new(info)))
+      source.opens.should eq(0)
+      native = texture.to_gpu(renderer)
+      texture.to_gpu(renderer).same?(native).should be_true
+      source.opens.should eq(1)
+      source.readers.all?(&.closed?).should be_true
+      draw = G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(G::TextureRegion.new(texture)))
+      output = renderer.render([draw], G::RenderTarget.new(8, 8))
+      output.resource.source.should be_a(G::NativeTextureSource)
+      pixel(renderer.readback(output), 4, 4).should eq([128_u8, 0_u8, 0_u8, 128_u8])
+      held = output.to_gpu(renderer)
+      renderer.evict
+      output.to_gpu(renderer).same?(held).should be_true
+      reused = renderer.render([G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(G::TextureRegion.new(output)))], G::RenderTarget.new(8, 8))
+      pixel(renderer.readback(reused), 4, 4).should eq([128_u8, 0_u8, 0_u8, 128_u8])
+      blank = renderer.render([] of G::Draw, G::RenderTarget.new(8, 8))
+      pixel(renderer.readback(blank), 4, 4).should eq([0_u8, 0_u8, 0_u8, 0_u8])
+      pixel(renderer.readback(output), 4, 4).should eq([128_u8, 0_u8, 0_u8, 128_u8])
+      renderer.collect
+      other = Garnet::Metal::Renderer.new
+      begin
+        expect_raises(G::IncompatibleDevice) { output.to_gpu(other) }
+      ensure
+        other.close
+      end
+    ensure
+      renderer.close
+    end
+    renderer.close
+    expect_raises(Exception, /closed/) { renderer.render([] of G::Draw, G::RenderTarget.new(1, 1)) }
+  end
+
+  it "shares unchanged mesh streams and respects padded top-left image rows" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      image = G::Image.new(1, 2, Bytes[255, 0, 0, 255, 9, 9, 9, 9, 0, 0, 255, 255, 9, 9, 9, 9], row_stride: 8)
+      texture = G::Texture.new(image)
+      mesh = Garnet::Graphics::Testing.quad
+      draw = G::Draw.new(mesh, G::Material.new(G::TextureRegion.new(texture)))
+      result = renderer.readback(renderer.render([draw], G::RenderTarget.new(8, 8)))
+      pixel(result, 4, 0).should eq([255_u8, 0_u8, 0_u8, 255_u8])
+      pixel(result, 4, 7).should eq([0_u8, 0_u8, 255_u8, 255_u8])
+      renderer.cached_stream_count.should eq(3)
+      draw.mesh = mesh.with_positions(G::Stream(Float32).new(mesh.positions.map { |v| v * 0.5_f32 }))
+      result = renderer.readback(renderer.render([draw], G::RenderTarget.new(8, 8)))
+      pixel(result, 0, 0).should eq([0_u8, 0_u8, 0_u8, 0_u8])
+      renderer.cached_stream_count.should eq(4)
+    ensure
+      renderer.close
+    end
+  end
+end
+
+class TruncatedSource < Garnet::Content::Source
+  getter readers = [] of IO
+
+  def open : IO
+    io = IO::Memory.new(Bytes[1, 2], false)
+    @readers << io
+    io
+  end
+end
+
+describe "Metal failure recovery" do
+  it "closes failed readers, leaves no cached texture and accepts the next render" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      source = TruncatedSource.new
+      info = G::ImageInfo.new(1, 1)
+      texture = G::Texture.new(G::TextureResource.new(info, source, G::RGBA8Decoder.new(info)))
+      expect_raises(IO::EOFError) { texture.to_gpu(renderer) }
+      source.readers.all?(&.closed?).should be_true
+      renderer.cached_texture_count.should eq(0)
+      expect_raises(Exception, /limit/) do
+        renderer.render([] of G::Draw, G::RenderTarget.new(16385, 1))
+      end
+      output = renderer.render([] of G::Draw, G::RenderTarget.new(2, 2))
+      pixel(renderer.readback(output), 0, 0).should eq([0_u8, 0_u8, 0_u8, 0_u8])
+      renderer.close
+      expect_raises(Exception, /closed/) { output.to_gpu(renderer) }
+    ensure
+      renderer.close
+    end
+  end
+end
+
+describe "Metal 3D rendering" do
+  it "selects a custom fragment program per material and binds its parameters" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      custom = G::Fragment3D.new(metal: <<-MSL)
+        fragment float4 mesh3d_fragment(Mesh3DVertex input [[stage_in]],
+          constant float4 &parameters [[buffer(4)]]) {
+          return parameters;
+        }
+        MSL
+      matrix = Garnet::Math::Mat4
+      left = matrix.identity.translate(-1_f32, 1_f32, -1_f32).scale(1_f32, 2_f32, 1_f32)
+      mesh = G::Mesh3D::PLANE
+      draws = [
+        G::Draw3D.new(mesh, left, material: G::Material3D.new(program: custom, parameters: StaticArray[0_f32, 0_f32, 1_f32, 1_f32])),
+        G::Draw3D.new(mesh, left.translate(1_f32, 0_f32, 0_f32), material: G::Material3D.new(unlit: true)),
+      ]
+      frame = G::Frame3D.new(draws, matrix.orthographic(2_f32, 2_f32, 0.1_f32, 10_f32), G::RenderTarget.new(16, 16))
+      image = renderer.readback(renderer.render(frame))
+      pixel(image, 4, 8).should eq([0_u8, 0_u8, 255_u8, 255_u8])
+      pixel(image, 12, 8).should eq([255_u8, 255_u8, 255_u8, 255_u8])
+    ensure
+      renderer.close
+    end
+  end
+
+  it "samples per-draw textures and uses the material's alpha and depth policy" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      matrix = Garnet::Math::Mat4
+      mesh = G::Mesh3D.new(
+        G::Stream(Float32).new([-1_f32, -1_f32, 0_f32, 1_f32, -1_f32, 0_f32,
+                                1_f32, 1_f32, 0_f32, -1_f32, 1_f32, 0_f32]),
+        G::Stream(UInt32).new([0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32]),
+        uvs: G::Stream(Float32).new([0_f32, 1_f32, 1_f32, 1_f32, 1_f32, 0_f32, 0_f32, 0_f32]))
+      rgba = Bytes[255, 0, 0, 0, 255, 0, 0, 255]
+      texture = G::Texture.new(G::Image.new(2, 1, rgba, color_space: G::ColorSpace::Linear))
+      background = G::Material3D.new(tint: Garnet::Color.new(0_f32, 0_f32, 1_f32, 1_f32), unlit: true)
+      mask = G::Material3D.new(texture: texture, unlit: true, alpha: :cutout)
+      translucent = G::Material3D.new(tint: Garnet::Color.new(0_f32, 1_f32, 0_f32, 0.5_f32), unlit: true, alpha: :blend)
+      draws = [
+        G::Draw3D.new(mesh, matrix.identity.translate(0_f32, 0_f32, -3_f32), material: background),
+        G::Draw3D.new(mesh, matrix.identity.translate(0_f32, 0_f32, -2_f32), material: mask),
+        G::Draw3D.new(mesh, matrix.identity.translate(0_f32, 0_f32, -1_f32), material: translucent),
+      ]
+      camera = matrix.orthographic(4_f32, 4_f32, 0.1_f32, 10_f32)
+      image = renderer.readback(renderer.render(G::Frame3D.new(draws, camera, G::RenderTarget.new(32, 32))))
+      pixel(image, 12, 16).should eq([0_u8, 128_u8, 128_u8, 255_u8])
+      pixel(image, 20, 16).should eq([128_u8, 128_u8, 0_u8, 255_u8])
+    ensure
+      renderer.close
+    end
+  end
+
+  it "uses perspective and depth to resolve opaque meshes in either submission order" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      matrix = Garnet::Math::Mat4
+      camera = matrix.perspective((Math::PI / 2).to_f32, 1_f32, 0.1_f32, 20_f32)
+      mesh = G::Mesh3D.new(
+        G::Stream(Float32).new([-1_f32, -1_f32, 0_f32, 1_f32, -1_f32, 0_f32,
+                                1_f32, 1_f32, 0_f32, -1_f32, 1_f32, 0_f32]),
+        G::Stream(UInt32).new([0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32]))
+      red = Garnet::Color.new(1_f32, 0_f32, 0_f32, 1_f32)
+      blue = Garnet::Color.new(0_f32, 0_f32, 1_f32, 1_f32)
+      green = Garnet::Color.new(0_f32, 1_f32, 0_f32, 1_f32)
+      near = G::Draw3D.new(mesh, matrix.identity.translate(0_f32, 0_f32, -2_f32), red)
+      far = G::Draw3D.new(mesh, matrix.identity.translate(0_f32, 0_f32, -4_f32).scale(3_f32, 3_f32), blue)
+      behind_camera = G::Draw3D.new(mesh, matrix.identity.translate(0_f32, 0_f32, 1_f32), green)
+      target = G::RenderTarget.new(64, 64)
+
+      [[near, far, behind_camera], [far, behind_camera, near]].each do |draws|
+        image = renderer.readback(renderer.render_3d(draws, target, camera))
+        center = pixel(image, 32, 32)
+        center[0].should be > 80
+        center[1, 3].should eq([0_u8, 0_u8, 255_u8])
+        edge = pixel(image, 52, 32)
+        edge[0, 2].should eq([0_u8, 0_u8])
+        edge[2].should be > 80
+        pixel(image, 2, 32).should eq([0_u8, 0_u8, 0_u8, 0_u8])
+      end
+
+      # The next pass clears depth even when reusing the same extent.
+      far_only = renderer.readback(renderer.render_3d([far], target, camera))
+      pixel(far_only, 32, 32)[2].should be > 80
+
+      cutout = renderer.compile_3d_shader(<<-MSL)
+        fragment float4 mesh3d_fragment(Mesh3DVertex input [[stage_in]]) {
+            if (input.color.r > 0.9 && input.object_position.x < 0.0) {
+                discard_fragment();
+            }
+            return float4(0.0, input.color.r, input.color.b, 1.0);
+        }
+        MSL
+      begin
+        image = renderer.readback(renderer.render_3d([near, far], target, camera, shader: cutout))
+        pixel(image, 24, 32).should eq([0_u8, 0_u8, 255_u8, 255_u8])
+        pixel(image, 40, 32).should eq([0_u8, 255_u8, 0_u8, 255_u8])
+      ensure
+        cutout.close
+      end
+    ensure
+      renderer.close
+    end
+  end
+  it "draws outline shells at a constant pixel width and contour lines from depth" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      matrix = Garnet::Math::Mat4
+      stream = G::Stream(Float32)
+      camera = matrix.perspective((Math::PI / 2).to_f32, 2_f32, 0.1_f32, 50_f32)
+      corners = [-1_f32, -1_f32, 0_f32, 1_f32, -1_f32, 0_f32, 1_f32, 1_f32, 0_f32, -1_f32, 1_f32, 0_f32]
+      indices = G::Stream(UInt32).new([0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32])
+      square = G::Mesh3D.new(stream.new(corners), indices, normals: stream.new(corners))
+      target = G::RenderTarget.new(160, 80)
+      plain = G::Material3D.new(tint: Garnet::Color.new(1_f32, 0_f32, 0_f32, 1_f32), unlit: true)
+      shell = G::Material3D.new(tint: Garnet::Color.new(1_f32, 0_f32, 0_f32, 1_f32), unlit: true, outline_pixels: 2)
+      lit = ->(image : G::Image) { (0...160).count { |x| pixel(image, x, 40)[0] > 128 } }
+      {-3_f32, -12_f32}.each do |z|
+        at = matrix.identity.translate(0_f32, 0_f32, z)
+        widths = {plain, shell}.map do |material|
+          lit.call(renderer.readback(renderer.render_3d([G::Draw3D.new(square, at, material: material)], target, camera, outline_scale: 2)))
+        end
+        (widths[1] - widths[0]).should be_close(8, 1)
+      end
+      wall = G::Draw3D.new(G::Mesh3D.new(stream.new(corners.map_with_index { |v, i| i % 3 == 2 ? v : v * 60 }), indices),
+        matrix.identity.translate(0_f32, 0_f32, -20_f32), material: G::Material3D.new(unlit: true))
+      near = G::Draw3D.new(square, matrix.identity.translate(0_f32, 0_f32, -3_f32), material: G::Material3D.new(unlit: true))
+      edges = {G::Edges3D.new(contour_pixels: 2), camera.inverse?.not_nil!}
+      image = renderer.readback(renderer.render_3d([wall, near], target, camera, edges: edges))
+      (0...160).count { |x| pixel(image, x, 40)[0] < 60 }.should be_close(4, 1)
+    ensure
+      renderer.close
+    end
+  end
+end

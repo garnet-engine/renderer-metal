@@ -1,0 +1,456 @@
+module Garnet::Metal::Execution
+  alias M = ::Metal
+
+  abstract class Resource
+    getter device : Device
+    @released = false
+
+    def initialize(@device)
+    end
+
+    def closed? : Bool
+      @released || device.closed?
+    end
+
+    abstract def close
+  end
+
+  class Buffer < Resource
+    getter handle : M::Buffer
+
+    def initialize(device, @handle)
+      super(device)
+    end
+
+    def close
+      return if @released
+      @handle.close
+      @released = true
+    end
+  end
+
+  class Texture < Resource
+    getter handle : M::Texture
+    getter width : Int32
+    getter height : Int32
+    # Allocated mip levels (`mipmapLevelCount`).
+    getter levels : Int32
+
+    def initialize(device, @handle, @width, @height, @levels = 1)
+      super(device)
+    end
+
+    def close
+      return if @released
+      @handle.close
+      @released = true
+    end
+  end
+
+  class Device
+    # Default paint parameters for draws without a paint (read-only).
+    NO_PAINT = Array(Float32).new(140, 0_f32)
+
+    getter? closed = false
+    @owner = Thread.current
+    @device : M::Device
+    @queue : M::CommandQueue
+    @library : M::Library
+    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::DirectBlend) => M::RenderPipelineState
+    @presentation_pipelines = {} of M::PixelFormat => M::RenderPipelineState
+    @nearest : M::SamplerState
+    @linear : M::SamplerState
+    @samplers_2d = {} of Graphics::Sampler => M::SamplerState
+    @command : M::CommandBuffer?
+    @encoder : M::RenderCommandEncoder?
+    @active_output : Texture?
+    @active_format = Graphics::ColorFormat::RGBA8
+
+    def initialize
+      @device = M::Device.default
+      @queue = @device.new_command_queue.not_nil!
+      @library = @device.new_library({{ read_file("#{__DIR__}/../../../shaders/unlit.metal") }})
+      setup_2d_pipelines(Graphics::ColorFormat::RGBA8)
+      sampler = M::SamplerDescriptor.new
+      sampler.s_address_mode = M::SamplerAddressMode::ClampToEdge
+      sampler.t_address_mode = M::SamplerAddressMode::ClampToEdge
+      sampler.min_filter = M::SamplerMinMagFilter::Nearest
+      sampler.mag_filter = M::SamplerMinMagFilter::Nearest
+      @nearest = @device.new_sampler_state_with_descriptor(sampler).not_nil!
+      sampler.min_filter = M::SamplerMinMagFilter::Linear
+      sampler.mag_filter = M::SamplerMinMagFilter::Linear
+      @linear = @device.new_sampler_state_with_descriptor(sampler).not_nil!
+    end
+
+    # A shared buffer of *size* bytes, filled in place by the block (which
+    # gets its memory), with no staging copy on the CPU either.
+    def upload_buffer(size : Int32, & : Bytes ->) : Buffer
+      M.autoreleasepool do
+        check
+        raise ArgumentError.new("Invalid buffer extent") if size <= 0 || size.to_u64 > @device.max_buffer_length
+        output = @device.new_buffer(size.to_u64)
+        pointer = output.contents
+        raise "Buffer is not CPU accessible" if pointer.null?
+        yield Slice.new(pointer.as(UInt8*), size)
+        Buffer.new(self, output)
+      end
+    end
+
+    def upload_buffer(bytes : Bytes) : Buffer
+      M.autoreleasepool do
+        check
+        raise ArgumentError.new("Invalid buffer extent") if bytes.empty? || bytes.size.to_u64 > @device.max_buffer_length
+        # Apple GPUs share memory with the CPU: a shared buffer is read in
+        # place, with no staging copy or blit submission.
+        output = @device.new_buffer(bytes.size.to_u64)
+        output.write(bytes)
+        Buffer.new(self, output)
+      end
+    end
+
+    private def make_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1) : Texture
+      raise ArgumentError.new("Texture extent exceeds Metal baseline limit") unless 0 < width <= 16384 && 0 < height <= 16384
+      descriptor = M::TextureDescriptor.new
+      descriptor.texture_type = M::TextureType::Type2D
+      descriptor.width = width.to_u64
+      descriptor.height = height.to_u64
+      # The sRGB format makes sampling and mip generation filter in linear light.
+      descriptor.pixel_format = hdr ? M::PixelFormat::RGBA16Float : srgb ? M::PixelFormat::RGBA8Unorm_sRGB : M::PixelFormat::RGBA8Unorm
+      descriptor.mipmap_level_count = levels.to_u64
+      descriptor.storage_mode = M::StorageMode::Private
+      descriptor.usage = target ? M::TextureUsage::ShaderRead | M::TextureUsage::RenderTarget : M::TextureUsage::ShaderRead
+      Texture.new(self, @device.new_texture(descriptor), width, height, levels)
+    end
+
+    # Uploads level 0 and, with *levels* > 1, generates the rest of the chain.
+    def upload_texture(width : Int32, height : Int32, srgb : Bool, bytes : Bytes, levels = 1) : Texture
+      raise ArgumentError.new("Pixel extent mismatch") unless bytes.size.to_i64 == width.to_i64 * height * 4
+      output = dynamic_texture(width, height, srgb, levels)
+      update_texture(output, bytes, 0, 0, width, height)
+      output
+    rescue error
+      output.try(&.close)
+      raise error
+    end
+
+    def dynamic_texture(width : Int32, height : Int32, srgb : Bool, levels = 1) : Texture
+      M.autoreleasepool do
+        check
+        make_texture(width, height, srgb, false, levels: levels)
+      end
+    end
+
+    def copy_dynamic(texture : Texture, srgb : Bool) : Texture
+      M.autoreleasepool do
+        check_resource(texture)
+        output = make_texture(texture.width, texture.height, srgb, false)
+        begin
+          blit { |encoder| encoder.copy_from_texture_to_texture(texture.handle, output.handle) }
+          output
+        rescue error
+          output.close
+          raise error
+        end
+      end
+    end
+
+    def update_texture(texture : Texture, bytes : Bytes, x : Int32, y : Int32, width : Int32, height : Int32) : Nil
+      M.autoreleasepool do
+        check_resource(texture)
+        row = (width * 4 + 255) & ~255
+        staging = @device.new_buffer((row * height).to_u64)
+        begin
+          height.times { |y| staging.write(bytes[y * width * 4, width * 4], y * row) }
+          blit do |encoder|
+            encoder.copy_from_buffer_source_offset_source_bytes_per_row_source_bytes_per_image_source_size_to_texture_destination_slice_destination_level_destination_origin(
+              staging, 0_u64, row.to_u64, (row * height).to_u64, size(width, height), texture.handle, 0_u64, 0_u64, M::Origin.new(x: x.to_u64, y: y.to_u64))
+            # Rebuild the chain from the new level 0 (every upload of a
+            # mipmapped texture replaces the whole image).
+            encoder.generate_mipmaps_for_texture(texture.handle) if texture.levels > 1
+          end
+        ensure
+          staging.close
+        end
+      end
+    end
+
+    def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8) : Texture
+      M.autoreleasepool do
+        check
+        raise Graphics::Error.new("Render already active") if @active_output
+        if destination
+          check_resource(destination)
+          raise ArgumentError.new("Render destination extent mismatch") unless destination.width == width && destination.height == height
+        end
+        output = destination || make_texture(width, height, false, true, hdr: format.hdr?)
+        pass = M::RenderPassDescriptor.new
+        attachment = pass.color_attachments.object_at_indexed_subscript(0_u64)
+        attachment.texture = output.handle
+        attachment.load_action = M::LoadAction::Clear
+        attachment.store_action = M::StoreAction::Store
+        attachment.clear_color = M::ClearColor.new
+        command = @queue.command_buffer.not_nil!
+        encoder = command.render_command_encoder_with_descriptor(pass).not_nil!
+        encoder.set_render_pipeline_state(pipeline_2d(format, Graphics::DirectBlend::SourceOver))
+        encoder.set_cull_mode(M::CullMode::None)
+        encoder.set_viewport(M::Viewport.new(width: width.to_f64, height: height.to_f64, zfar: 1_f64))
+        @command, @encoder, @active_output, @active_format = command, encoder, output, format
+        output
+      end
+    end
+
+    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, params : Array(Float32), sampler : Graphics::Sampler, mask : Texture? = nil, paint_params : Array(Float32) = NO_PAINT, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver)
+      M.autoreleasepool do
+        check
+        encoder = @encoder || raise Graphics::Error.new("No active render pass")
+        raise ArgumentError.new("Expected 28 draw and 140 paint parameters") unless params.size == 28 && paint_params.size == 140
+        check_resource(positions)
+        check_resource(uvs)
+        check_resource(indices)
+        check_resource(texture)
+        raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
+        encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, 0_u64)
+        encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, 1_u64)
+        data = Bytes.new(params.to_unsafe.as(UInt8*), params.size * sizeof(Float32))
+        encoder.set_render_pipeline_state(pipeline_2d(@active_format, blend))
+        encoder.set_vertex_texture_at_index((vertex_tint || texture).handle, 0_u64)
+        has_tint = vertex_tint ? 1_u32 : 0_u32
+        encoder.vertex_bytes(Bytes.new(pointerof(has_tint).as(UInt8*), 4), 3_u64)
+        encoder.vertex_bytes(data, 2_u64)
+        encoder.fragment_bytes(data, 0_u64)
+        encoder.fragment_bytes(Bytes.new(paint_params.to_unsafe.as(UInt8*), paint_params.size * sizeof(Float32)), 1_u64)
+
+        check_resource(mask) if mask
+        encoder.set_fragment_texture_at_index((mask || texture).handle, 1_u64)
+        encoder.set_fragment_texture_at_index(texture.handle, 0_u64)
+        encoder.set_fragment_sampler_state_at_index(sampler_2d(sampler), 0_u64)
+        encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
+      end
+    end
+
+    def end_render
+      M.autoreleasepool do
+        begin
+          check
+          encoder = @encoder || raise Graphics::Error.new("No active render pass")
+          encoder.end_encoding
+          @encoder = nil
+          complete(@command.not_nil!)
+        ensure
+          abort_render
+        end
+      end
+    end
+
+    def abort_render
+      M.autoreleasepool do
+        check
+        @encoder.try(&.end_encoding)
+        @encoder = nil
+        @command = nil
+        @active_output = nil
+      end
+    end
+
+    def readback(texture : Texture) : Bytes
+      M.autoreleasepool do
+        check_resource(texture)
+        raise Graphics::Error.new("Readback during a render pass") if @active_output
+        row = (texture.width * 4 + 255) & ~255
+        staging = @device.new_buffer((row * texture.height).to_u64)
+        begin
+          blit(wait: true) do |encoder|
+            encoder.copy_from_texture_source_slice_source_level_source_origin_source_size_to_buffer_destination_offset_destination_bytes_per_row_destination_bytes_per_image(
+              texture.handle, 0_u64, 0_u64, M::Origin.new, size(texture.width, texture.height), staging, 0_u64, row.to_u64, (row * texture.height).to_u64)
+          end
+          ptr = staging.contents.as(UInt8*)
+          raise "Buffer is not CPU accessible" if ptr.null?
+          stride = texture.width * 4
+          bytes = Bytes.new(stride * texture.height)
+          texture.height.times do |y|
+            bytes[y * stride, stride].copy_from(Slice.new(ptr + y * row, stride))
+          end
+          M.keep_alive(staging)
+          bytes
+        ensure
+          staging.close
+        end
+      end
+    end
+
+    def present(texture : Texture, drawable : M::Drawable, destination : M::Texture) : Nil
+      M.autoreleasepool do
+        check_resource(texture)
+        raise Graphics::Error.new("Presentation during a render pass") if @active_output
+        unless destination.device.to_unsafe == @device.to_unsafe
+          raise Graphics::IncompatibleDevice.new("Drawable belongs to another Metal device")
+        end
+        pipeline = presentation_pipeline(destination.pixel_format)
+        pass = M::RenderPassDescriptor.new
+        attachment = pass.color_attachments.object_at_indexed_subscript(0_u64)
+        attachment.texture = destination
+        attachment.load_action = M::LoadAction::DontCare
+        attachment.store_action = M::StoreAction::Store
+        command = @queue.command_buffer.not_nil!
+        encoder = command.render_command_encoder_with_descriptor(pass).not_nil!
+        encoder.set_render_pipeline_state(pipeline)
+        encoder.set_fragment_texture_at_index(texture.handle, 0_u64)
+        encoder.set_fragment_sampler_state_at_index(@linear, 0_u64)
+        encoder.draw_primitives_vertex_start_vertex_count(M::PrimitiveType::Triangle, 0_u64, 3_u64)
+        encoder.end_encoding
+        command.present_drawable(drawable)
+        complete(command)
+        throttle(command)
+      end
+    end
+
+    def close
+      M.autoreleasepool do
+        return if closed?
+        check
+        abort_render
+        @pending.last?.try(&.wait_until_completed)
+        @pending.clear
+        @presents.clear
+        @pipelines.each_value(&.close)
+        close_3d
+        @presentation_pipelines.each_value(&.close)
+        @library.close
+        @nearest.close
+        @linear.close
+        @samplers_2d.each_value(&.close)
+        @queue.close
+        @device.close
+        @closed = true
+      end
+    end
+
+    private def pipeline_2d(format : Graphics::ColorFormat, mode : Graphics::DirectBlend) : M::RenderPipelineState
+      @pipelines[{format, mode}]? || begin
+        setup_2d_pipelines(format)
+        @pipelines[{format, mode}]
+      end
+    end
+
+    private def setup_2d_pipelines(format : Graphics::ColorFormat) : Nil
+      descriptor = M::RenderPipelineDescriptor.new
+      descriptor.vertex_function = @library.new_function("vertex_main")
+      descriptor.fragment_function = @library.new_function("fragment_main")
+      attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
+      attachment.pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
+      attachment.blending_enabled = true
+      attachment.source_alpha_blend_factor = M::BlendFactor::One
+      Graphics::DirectBlend.each do |mode|
+        attachment.source_rgb_blend_factor = mode.multiply? ? M::BlendFactor::DestinationColor : M::BlendFactor::One
+        attachment.destination_rgb_blend_factor = case mode
+                                                  when .additive? then M::BlendFactor::One
+                                                  when .screen?   then M::BlendFactor::OneMinusSourceColor
+                                                  else                 M::BlendFactor::OneMinusSourceAlpha
+                                                  end
+        attachment.destination_alpha_blend_factor = mode.additive? ? M::BlendFactor::One : M::BlendFactor::OneMinusSourceAlpha
+        @pipelines[{format, mode}] = @device.new_render_pipeline(descriptor)
+      end
+    end
+
+    private def presentation_pipeline(format : M::PixelFormat) : M::RenderPipelineState
+      @presentation_pipelines[format] ||= begin
+        descriptor = M::RenderPipelineDescriptor.new
+        descriptor.vertex_function = @library.new_function("present_vertex")
+        descriptor.fragment_function = @library.new_function("present_fragment")
+        descriptor.color_attachments.object_at_indexed_subscript(0_u64).pixel_format = format
+        @device.new_render_pipeline(descriptor)
+      end
+    end
+
+    # The highest sampler anisotropy Metal supports.
+    MAX_ANISOTROPY = 16
+
+    # Clamp-to-edge sampler for 2D draws. Mip levels and anisotropy only
+    # apply when the caller passes them for a mipmapped texture.
+    private def sampler_2d(settings : Graphics::Sampler) : M::SamplerState
+      return settings.filter.linear? ? @linear : @nearest if settings.mip.none? && settings.anisotropy == 1
+      @samplers_2d[settings] ||= begin
+        descriptor = M::SamplerDescriptor.new
+        descriptor.s_address_mode = M::SamplerAddressMode::ClampToEdge
+        descriptor.t_address_mode = M::SamplerAddressMode::ClampToEdge
+        filter = settings.filter.linear? ? M::SamplerMinMagFilter::Linear : M::SamplerMinMagFilter::Nearest
+        descriptor.min_filter = filter
+        descriptor.mag_filter = filter
+        descriptor.mip_filter = mip_filter(settings.mip)
+        descriptor.max_anisotropy = settings.anisotropy.clamp(1, MAX_ANISOTROPY).to_u64
+        @device.new_sampler_state_with_descriptor(descriptor).not_nil!
+      end
+    end
+
+    private def mip_filter(mip : Graphics::MipFilter) : M::SamplerMipFilter
+      case mip
+      in .none?    then M::SamplerMipFilter::NotMipmapped
+      in .nearest? then M::SamplerMipFilter::Nearest
+      in .linear?  then M::SamplerMipFilter::Linear
+      end
+    end
+
+    private def size(width, height)
+      M::Size.new(width: width.to_u64, height: height.to_u64, depth: 1_u64)
+    end
+
+    private def blit(wait = false, &)
+      command = @queue.command_buffer.not_nil!
+      encoder = command.blit_encoder
+      yield encoder
+      encoder.end_encoding
+      complete(command, wait)
+    end
+
+    # Committed command buffers not yet seen to finish, oldest first.
+    @pending = Deque(M::CommandBuffer).new
+    # Presentation command buffers still in flight, oldest first.
+    @presents = Deque(M::CommandBuffer).new
+
+    # Commits `command` without waiting. One queue runs command buffers in
+    # commit order and each retains the resources it references, so later
+    # work sees earlier results and closing a resource early is safe. Only a
+    # CPU read of GPU output (`wait: true`) has to block.
+    private def complete(command, wait = false)
+      command.commit
+      @pending << command
+      command.wait_until_completed if wait
+      settle
+    end
+
+    # Total GPU time, in seconds, of every command buffer seen to finish
+    # (on all devices): a profiler's difference between two reads is the
+    # GPU's work in between, which frame timing alone can't separate from
+    # waiting.
+    class_getter gpu_seconds = 0.0
+
+    # Drops finished command buffers and reports any that failed.
+    private def settle : Nil
+      while command = @pending.first?
+        status = command.status
+        break unless status.completed? || status.error?
+        @pending.shift
+        raise Graphics::BackendError.new("Metal submission failed") if status.error?
+        @@gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
+      end
+    end
+
+    # Keeps at most `frames` presentations queued ahead of the GPU.
+    private def throttle(command, frames = 2) : Nil
+      @presents << command
+      while @presents.size > frames
+        @presents.shift.wait_until_completed
+      end
+    end
+
+    private def check
+      raise Graphics::ClosedError.new("Metal device is closed") if closed?
+      raise Graphics::Error.new("Metal device used outside owner thread") unless Thread.current == @owner
+    end
+
+    private def check_resource(resource : Resource)
+      check
+      raise Graphics::IncompatibleDevice.new("Resource belongs to another or closed Metal device") unless resource.device.same?(self) && !resource.closed?
+    end
+  end
+end

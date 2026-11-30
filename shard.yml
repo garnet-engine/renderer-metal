@@ -1,0 +1,19 @@
+name: garnet-renderer-metal
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Concrete Metal renderer for Garnet graphics
+dependencies:
+  metal:
+    path: ../metal.cr
+  garnet-graphics:
+    path: ../graphics
+development_dependencies:
+  appkit:
+    path: ../appkit.cr
+  garnet-graphics-testing:
+    path: ../graphics-testing
+  garnet-renderer-gl:
+    path: ../renderer-gl
+  garnet-platform-glfw:
+    path: ../platform-glfw

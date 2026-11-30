@@ -1,0 +1,7 @@
+require "metal"
+require "garnet-graphics"
+require "weak_ref"
+require "./garnet-renderer-metal/execution/device"
+require "./garnet-renderer-metal/renderer"
+require "./garnet-renderer-metal/execution/mesh3d"
+require "./garnet-renderer-metal/mesh3d"
