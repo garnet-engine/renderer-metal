@@ -1,6 +1,8 @@
 require "spec"
 require "../src/garnet-renderer-metal"
 require "garnet-graphics-testing"
+# Fragment programs generated from spec/fixtures/shaders by `garnet shaders build`.
+require "./fixtures/*"
 
 alias G = Garnet::Graphics
 
@@ -152,17 +154,15 @@ describe "Metal 3D rendering" do
   it "selects a custom fragment program per material and binds its parameters" do
     renderer = Garnet::Metal::Renderer.new
     begin
-      custom = G::Fragment3D.new(metal: <<-MSL)
-        fragment float4 mesh3d_fragment(Mesh3DVertex input [[stage_in]],
-          constant float4 &parameters [[buffer(4)]]) {
-          return parameters;
-        }
-        MSL
+      custom = G::Fragment3D.new(MetalSpecShaders::ParameterColor::PARAMETER_COLOR_FRAGMENT,
+        MetalSpecShaders::ParameterColor::ParameterColorParameters)
+      blue = MetalSpecShaders::ParameterColor::ParameterColorParameters.new
+      blue.color = StaticArray[0_f32, 0_f32, 1_f32, 1_f32]
       matrix = Garnet::Math::Mat4
       left = matrix.identity.translate(-1_f32, 1_f32, -1_f32).scale(1_f32, 2_f32, 1_f32)
       mesh = G::Mesh3D::PLANE
       draws = [
-        G::Draw3D.new(mesh, left, material: G::Material3D.new(program: custom, parameters: StaticArray[0_f32, 0_f32, 1_f32, 1_f32])),
+        G::Draw3D.new(mesh, left, material: G::Material3D.new(program: custom, parameters: G::ShaderParameters.new(blue))),
         G::Draw3D.new(mesh, left.translate(1_f32, 0_f32, 0_f32), material: G::Material3D.new(unlit: true)),
       ]
       frame = G::Frame3D.new(draws, matrix.orthographic(2_f32, 2_f32, 0.1_f32, 10_f32), G::RenderTarget.new(16, 16))
@@ -234,21 +234,13 @@ describe "Metal 3D rendering" do
       far_only = renderer.readback(renderer.render_3d([far], target, camera))
       pixel(far_only, 32, 32)[2].should be > 80
 
-      cutout = renderer.compile_3d_shader(<<-MSL)
-        fragment float4 mesh3d_fragment(Mesh3DVertex input [[stage_in]]) {
-            if (input.color.r > 0.9 && input.object_position.x < 0.0) {
-                discard_fragment();
-            }
-            return float4(0.0, input.color.r, input.color.b, 1.0);
-        }
-        MSL
-      begin
-        image = renderer.readback(renderer.render_3d([near, far], target, camera, shader: cutout))
-        pixel(image, 24, 32).should eq([0_u8, 0_u8, 255_u8, 255_u8])
-        pixel(image, 40, 32).should eq([0_u8, 255_u8, 0_u8, 255_u8])
-      ensure
-        cutout.close
-      end
+      # A material program discards the near quad's left half, uncovering the far one.
+      cutout = G::Fragment3D.new(MetalSpecShaders::LeftCutout::LEFT_CUTOUT_FRAGMENT)
+      half = G::Draw3D.new(near.mesh, near.transform, material: G::Material3D.new(tint: red, program: cutout))
+      backdrop = G::Draw3D.new(far.mesh, far.transform, material: G::Material3D.new(tint: blue, unlit: true))
+      image = renderer.readback(renderer.render_3d([half, backdrop], target, camera))
+      pixel(image, 24, 32).should eq([0_u8, 0_u8, 255_u8, 255_u8])
+      pixel(image, 40, 32).should eq([0_u8, 255_u8, 0_u8, 255_u8])
     ensure
       renderer.close
     end

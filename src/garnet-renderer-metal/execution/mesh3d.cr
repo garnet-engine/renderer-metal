@@ -19,10 +19,6 @@ module Garnet::Metal::Execution
   end
 
   class Device
-    private MESH_3D_SOURCE = {{ read_file("#{__DIR__}/../../../shaders/mesh3d.metal") }}.sub(
-      "// GARNET_PHYSICAL_LIGHT",
-      "#define vec2 float2\n#define vec3 float3\n#define vec4 float4\n#define mat4 float4x4\n#define inversesqrt rsqrt\n" + Graphics::PHYSICAL_LIGHT_SOURCE + "\n#undef inversesqrt\n#undef mat4\n#undef vec4\n#undef vec3\n#undef vec2")
-
     # Edge lines (Graphics::Edges3D): a full-screen triangle that reads the
     # opaque draws' depth and blends ink over the color target.
     private EDGES_3D_SOURCE = "#include <metal_stdlib>\nusing namespace metal;\n" \
@@ -157,9 +153,33 @@ module Garnet::Metal::Execution
     @active_ssao_3d : Texture?
     @samplers_3d = {} of Graphics::Sampler3D => M::SamplerState
     @material_shaders_3d = {} of Tuple(Graphics::Fragment3D, Graphics::ColorFormat) => Shader3D
+    @vertex_function_3d : M::Function?
+    @zero_vertices_3d : M::Buffer?
+    @zero_vertices_size_3d = 0
 
-    def compile_3d_shader(fragment_source : String, *, format = Graphics::ColorFormat::RGBA8) : Shader3D
-      make_3d_shader(MESH_3D_SOURCE + "\n" + Graphics::LIGHTING_METAL + "\n" + fragment_source, "mesh3d_fragment", format)
+    # Vertex streams bind after the stage's own buffers (Draw3D at
+    # `Mesh3D::BINDINGS["draw"]`, parameters at 9).
+    VERTEX_BUFFER_BASE_3D = 16_u64
+    # Bytes per vertex of each stream, by attribute location: position, UV,
+    # normal, joint indices, joint weights, color.
+    VERTEX_STRIDES_3D = {12_u64, 8_u64, 12_u64, 16_u64, 16_u64, 16_u64}
+    VERTEX_FORMATS_3D = {M::VertexFormat::Float3, M::VertexFormat::Float2, M::VertexFormat::Float3,
+                         M::VertexFormat::Float4, M::VertexFormat::Float4, M::VertexFormat::Float4}
+    # Constant-buffer offsets must be 256-byte aligned.
+    UNIFORM_ALIGNMENT_3D = 256
+
+    # The pipelines of fragment *program* (the built-in mesh3d fragment when nil) for *format*.
+    def shader_3d(program : Graphics::Fragment3D?, format : Graphics::ColorFormat) : Shader3D
+      if program
+        @material_shaders_3d[{program, format}] ||= make_3d_shader(metal_source(program), program.metal_function, format)
+      else
+        entry = Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT
+        @default_shaders_3d[format] ||= make_3d_shader(metal_source(entry), entry.metal_function, format)
+      end
+    end
+
+    private def metal_source(program) : String
+      {% if flag?(:ios) %} program.metal_ios {% else %} program.metal {% end %}
     end
 
     # Encodes one 3D pass, or with *edges* / *ssao* multiple phases: opaque
@@ -227,12 +247,11 @@ module Garnet::Metal::Execution
               encoder.end_encoding
             end
           end
-          complete(command)
-          if (slot = @active_palette_slot) && slot < @palette_ring.size
-            buf, cap, _ = @palette_ring[slot]
-            @palette_ring[slot] = {buf, cap, command}
-            @active_palette_slot = nil
+          if (slot = @active_uniform_slot_3d) && slot < @uniform_ring_3d.size
+            buffer, capacity, _ = @uniform_ring_3d[slot]
+            @uniform_ring_3d[slot] = {buffer, capacity, command}
           end
+          complete(command)
           output
         rescue error
           output.close unless destination
@@ -241,28 +260,20 @@ module Garnet::Metal::Execution
           @active_depth_3d = nil
           @active_scene_depth_3d = nil
           @active_ssao_3d = nil
-          @active_palette_slot = nil
+          @active_uniform_slot_3d = nil
         end
       end
     end
 
-    def draw_3d(encoder : M::RenderCommandEncoder, positions : Buffer, indices : Buffer, uvs : Buffer?, normals : Buffer?, colors : Buffer?,
-                texture : Texture, premultiplied : Bool, batch : Graphics::DrawBatch3D,
-                view_projection : Garnet::Math::Mat4, shader : Shader3D?, output : Graphics::Output3D,
-                joints : Buffer?, weights : Buffer?, maps : Array(Tuple(Texture, Graphics::Sampler3D)),
-                format : Graphics::ColorFormat, palette : Tuple(M::Buffer, UInt64)? = nil,
-                outline : Tuple(Float32, Float32, Float32) = {0_f32, 0_f32, 0_f32},
-                flip_cull : Bool = false,
-                scene_depth_params : StaticArray(Float32, 4) = StaticArray[0_f32, 0_f32, 0_f32, -1_f32]) : Nil
+    # Draws *batch* with its packed Draw3D block at *uniforms* (a buffer and
+    # offset from `#stage_uniforms_3d`) and its material parameters at *parameters*.
+    def draw_3d(encoder : M::RenderCommandEncoder, batch : Graphics::DrawBatch3D, shader : Shader3D,
+                streams : StaticArray(Buffer?, 6), indices : Buffer, texture : Texture,
+                maps : Array(Tuple(Texture, Graphics::Sampler3D)), uniforms : Tuple(M::Buffer, UInt64),
+                parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false) : Nil
       draw = batch.draw
       material = draw.material
-      if output.color? && (program = material.program)
-        source = program.metal || raise ArgumentError.new("Material requires a Metal shader artifact")
-        shader = @material_shaders_3d[{program, format}] ||= compile_3d_shader(source, format: format)
-      end
-      shader ||= @default_shaders_3d[format] ||= make_3d_shader(MESH_3D_SOURCE, "mesh3d_lit", format)
       check_resource(shader)
-      raise ArgumentError.new("Metal shader format must match the target") unless shader.format == format
       pipeline = case material.alpha
                  when .additive? then shader.additive
                  when .blend?    then shader.blended
@@ -272,51 +283,48 @@ module Garnet::Metal::Execution
       encoder.set_depth_stencil_state(depth_state_3d(write: material.depth_write?))
       encoder.set_front_facing_winding(flip_cull ? M::Winding::Clockwise : M::Winding::CounterClockwise)
       encoder.set_cull_mode(material.double_sided? ? M::CullMode::None : M::CullMode::Back)
-      models = @model_floats
-      batch.each_transform do |matrix, i|
-        16.times { |k| models[i * 16 + k] = matrix.unsafe_fetch(k) }
+      zeros = zero_vertices_3d(draw.mesh.vertex_count)
+      streams.each_with_index do |stream, location|
+        encoder.set_vertex_buffer_offset_at_index(stream.try(&.handle) || zeros, 0_u64, VERTEX_BUFFER_BASE_3D + location)
       end
-      rgba = StaticArray[draw.color.red, draw.color.green, draw.color.blue, draw.color.alpha]
-      attributes = StaticArray[uvs ? 1_f32 : 0_f32, normals ? 1_f32 : 0_f32, draw.skin ? 1_f32 : 0_f32, colors ? 1_f32 : 0_f32]
-      values = StaticArray[draw.color.alpha, material.alpha.value.to_f32, material.cutoff, material.unlit? ? 1_f32 : 0_f32]
-      surface = StaticArray[premultiplied ? 1_f32 : 0_f32, 0_f32]
-      uv_transform = material.uv_transform
-      parameters = material.parameters
-      encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, 0_u64)
-      encoder.vertex_bytes(Bytes.new(models.to_unsafe.as(UInt8*), batch.size * 16 * sizeof(Float32)), 1_u64)
-      encoder.vertex_bytes(Bytes.new(view_projection.to_unsafe.as(UInt8*), 64), 2_u64)
-      encoder.vertex_bytes(Bytes.new(rgba.to_unsafe.as(UInt8*), 16), 3_u64)
-      encoder.set_vertex_buffer_offset_at_index((uvs || positions).handle, 0_u64, 4_u64)
-      encoder.set_vertex_buffer_offset_at_index((normals || positions).handle, 0_u64, 5_u64)
-      encoder.vertex_bytes(Bytes.new(attributes.to_unsafe.as(UInt8*), 16), 6_u64)
-      encoder.set_vertex_buffer_offset_at_index((joints || positions).handle, 0_u64, 7_u64)
-      encoder.set_vertex_buffer_offset_at_index((weights || positions).handle, 0_u64, 8_u64)
-      encoder.set_vertex_buffer_offset_at_index((colors || positions).handle, 0_u64, 10_u64)
-      # Outline width in target pixels (scale * material width) and one pixel in NDC.
-      extrude = StaticArray[material.outline_pixels * outline[0], outline[1], outline[2], material.outline_distance]
-      encoder.vertex_bytes(Bytes.new(extrude.to_unsafe.as(UInt8*), 16), 11_u64)
-      if draw.skin
-        buffer, offset = palette || raise ArgumentError.new("Skinned draw without a staged joint palette")
-        encoder.set_vertex_buffer_offset_at_index(buffer, offset, 9_u64)
-      else
-        encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, 9_u64)
+      bindings = Graphics::Shaders::Mesh3D::BINDINGS
+      buffer, offset = uniforms
+      encoder.set_vertex_buffer_offset_at_index(buffer, offset, bindings["draw"].to_u64)
+      encoder.set_fragment_buffer_offset_at_index(buffer, offset, bindings["draw"].to_u64)
+      if values = parameters
+        encoder.set_fragment_buffer_offset_at_index(values[0], values[1], PARAMETER_BINDING_3D)
       end
-      encoder.set_fragment_texture_at_index(texture.handle, 0_u64)
-      encoder.set_fragment_sampler_state_at_index(sampler_3d(material.sampler.for_levels(texture.levels)), 0_u64)
-      encoder.fragment_bytes(Bytes.new(values.to_unsafe.as(UInt8*), 16), 0_u64)
-      encoder.fragment_bytes(Bytes.new(surface.to_unsafe.as(UInt8*), 8), 1_u64)
-      encoder.fragment_bytes(Bytes.new(uv_transform.to_unsafe.as(UInt8*), 32), 2_u64)
-      encoder.fragment_bytes(Bytes.new(parameters.to_unsafe.as(UInt8*), 16), 4_u64)
-      physical = material.physical_uniforms
-      encoder.fragment_bytes(Bytes.new(physical.to_unsafe.as(UInt8*), 48), 7_u64)
-      encoder.fragment_bytes(Bytes.new(scene_depth_params.to_unsafe.as(UInt8*), 16), 13_u64)
-      encoder.set_fragment_texture_at_index(@active_scene_depth_3d.not_nil!.handle, 7_u64)
+      base = bindings["base"].to_u64
+      encoder.set_fragment_texture_at_index(texture.handle, base)
+      encoder.set_fragment_sampler_state_at_index(sampler_3d(material.sampler.for_levels(texture.levels)), base)
+      encoder.set_fragment_texture_at_index(@active_scene_depth_3d.not_nil!.handle, bindings["sceneDepthImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(@nearest, bindings["sceneDepthImage"].to_u64)
       maps.each_with_index do |(map, settings), index|
-        encoder.set_fragment_texture_at_index(map.handle, (index + 2).to_u64)
-        encoder.set_fragment_sampler_state_at_index(sampler_3d(settings.for_levels(map.levels)), (index + 2).to_u64)
+        slot = bindings[PHYSICAL_MAPS_3D[index]].to_u64
+        encoder.set_fragment_texture_at_index(map.handle, slot)
+        encoder.set_fragment_sampler_state_at_index(sampler_3d(settings.for_levels(map.levels)), slot)
       end
       encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset_instance_count(
         M::PrimitiveType::Triangle, draw.mesh.indices.size.to_u64, M::IndexType::UInt32, indices.handle, 0_u64, batch.size.to_u64)
+    end
+
+    PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
+    PARAMETER_BINDING_3D = 9_u64
+
+    # A zero-filled buffer at least *vertices* × 16 bytes long, which stands
+    # in for the vertex streams a mesh lacks.
+    private def zero_vertices_3d(vertices : Int32) : M::Buffer
+      needed = {vertices, 1}.max * 16
+      if (existing = @zero_vertices_3d) && @zero_vertices_size_3d >= needed
+        return existing
+      end
+      size = ::Math.pw2ceil(needed)
+      buffer = @device.new_buffer(size.to_u64)
+      buffer.write(Bytes.new(size))
+      # Encoded commands keep the previous buffer alive until they complete.
+      @zero_vertices_3d.try(&.close)
+      @zero_vertices_size_3d = size
+      @zero_vertices_3d = buffer
     end
 
     # Draws the edge lines in phase 1 of `#render_3d`.
@@ -402,74 +410,54 @@ module Garnet::Metal::Execution
       @ssao_textures_3d[key] = make_texture(width, height, false, true)
     end
 
-    # Reused instance-transform staging for one batch and 4-slot shared ring
-    # buffer for skinned joint palettes so consecutive in-flight passes never
-    # overwrite each other or allocate new MTLBuffers every frame.
-    @model_floats = Array(Float32).new(Graphics::DrawBatch3D::MAX_INSTANCES * 16, 0_f32)
-    @palette_floats = [] of Float32
-    @palette_offsets = [] of UInt64?
-    @palette_ring = [] of Tuple(M::Buffer, Int32, M::CommandBuffer?)
-    @palette_cursor = 0
-    @active_palette_slot : Int32? = nil
+    # A 4-slot ring of shared buffers for the per-draw uniform blocks of a
+    # pass, so consecutive in-flight passes never overwrite each other or
+    # allocate new MTLBuffers every frame.
+    @uniform_ring_3d = [] of Tuple(M::Buffer, Int32, M::CommandBuffer?)
+    @uniform_cursor_3d = 0
+    @active_uniform_slot_3d : Int32? = nil
 
-    # Packs every skinned batch's joint palette for one pass into a single
-    # shared ring-buffer slot, returning each batch's byte offset (256-byte aligned).
-    def stage_palettes_3d(batches : Array(Graphics::DrawBatch3D)) : Tuple(M::Buffer?, Array(UInt64?))
-      offsets = @palette_offsets
-      offsets.clear
-      floats = @palette_floats
-      floats.clear
-      batches.each do |batch|
-        unless skin = batch.draw.skin
-          offsets << nil
-          next
-        end
-        (64 - floats.size % 64).times { floats << 0_f32 } unless floats.size % 64 == 0
-        base = floats.size
-        offsets << (base * sizeof(Float32)).to_u64
-        skin.each_matrix_value { |_, value| floats << value }
-      end
-      return {nil, offsets} if floats.empty?
-      byte_len = floats.size * sizeof(Float32)
-      slot = @palette_cursor
-      @palette_cursor = (@palette_cursor + 1) & 3
-      buffer = if slot < @palette_ring.size
-                 old_buf, old_cap, last_cmd = @palette_ring[slot]
-                 if last_cmd
-                   status = last_cmd.status
-                   last_cmd.wait_until_completed unless status.completed? || status.error?
+    # Copies *bytes* (blocks laid out at `UNIFORM_ALIGNMENT_3D` offsets) into
+    # the next ring slot for the pass `#render_3d` encodes next.
+    def stage_uniforms_3d(bytes : Bytes) : M::Buffer
+      raise ArgumentError.new("No 3D uniforms to stage") if bytes.empty?
+      slot = @uniform_cursor_3d
+      @uniform_cursor_3d = (@uniform_cursor_3d + 1) & 3
+      buffer = if slot < @uniform_ring_3d.size
+                 old, capacity, last = @uniform_ring_3d[slot]
+                 if last
+                   status = last.status
+                   last.wait_until_completed unless status.completed? || status.error?
                  end
-                 if old_cap >= byte_len
-                   old_buf
+                 if capacity >= bytes.size
+                   @uniform_ring_3d[slot] = {old, capacity, nil}
+                   old
                  else
-                   old_buf.close
-                   new_cap = {byte_len, old_cap * 2}.max
-                   fresh = @device.new_buffer(new_cap.to_u64)
-                   @palette_ring[slot] = {fresh, new_cap, nil}
+                   old.close
+                   capacity = {bytes.size, capacity * 2}.max
+                   fresh = @device.new_buffer(capacity.to_u64)
+                   @uniform_ring_3d[slot] = {fresh, capacity, nil}
                    fresh
                  end
                else
-                 new_cap = {byte_len, 65536}.max
-                 fresh = @device.new_buffer(new_cap.to_u64)
-                 @palette_ring << {fresh, new_cap, nil}
-                 slot = @palette_ring.size - 1
+                 capacity = {bytes.size, 262_144}.max
+                 fresh = @device.new_buffer(capacity.to_u64)
+                 @uniform_ring_3d << {fresh, capacity, nil}
+                 slot = @uniform_ring_3d.size - 1
                  fresh
                end
-      buffer.write(Bytes.new(floats.to_unsafe.as(UInt8*), byte_len))
-      @active_palette_slot = slot
-      {buffer, offsets}
+      buffer.write(bytes)
+      @active_uniform_slot_3d = slot
+      buffer
     end
 
-    def bind_shadow_3d(encoder, texture, matrix : Garnet::Math::Mat4, parameters : StaticArray(Float32, 4)) : Nil
-      encoder.set_fragment_texture_at_index(texture.handle, 1_u64)
-      encoder.set_fragment_sampler_state_at_index(@nearest, 1_u64)
-      encoder.fragment_bytes(Bytes.new(matrix.to_unsafe.as(UInt8*), 64), 5_u64)
-      encoder.fragment_bytes(Bytes.new(parameters.to_unsafe.as(UInt8*), 16), 6_u64)
-    end
-
-    def bind_specular_3d(encoder, texture : Texture) : Nil
-      encoder.set_fragment_texture_at_index(texture.handle, 6_u64)
-      encoder.set_fragment_sampler_state_at_index(sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)), 6_u64)
+    # Binds the shadow atlas and specular environment shared by every draw of a pass.
+    def bind_frame_textures_3d(encoder, shadow : Texture, specular : Texture) : Nil
+      bindings = Graphics::Shaders::Mesh3D::BINDINGS
+      encoder.set_fragment_texture_at_index(shadow.handle, bindings["shadowImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(@nearest, bindings["shadowImage"].to_u64)
+      encoder.set_fragment_texture_at_index(specular.handle, bindings["specularImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)), bindings["specularImage"].to_u64)
     end
 
     private def make_3d_shader(source : String, fragment : String, format : Graphics::ColorFormat) : Shader3D
@@ -477,8 +465,9 @@ module Garnet::Metal::Execution
       M.autoreleasepool do
         library = @device.new_library(source)
         descriptor = M::RenderPipelineDescriptor.new
-        descriptor.vertex_function = library.new_function("mesh3d_vertex")
+        descriptor.vertex_function = vertex_function_3d
         descriptor.fragment_function = library.new_function(fragment)
+        descriptor.vertex_descriptor = vertex_descriptor_3d
         attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
         attachment.pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
         descriptor.depth_attachment_pixel_format = M::PixelFormat::Depth32Float
@@ -503,6 +492,28 @@ module Garnet::Metal::Execution
           raise error
         end
       end
+    end
+
+    private def vertex_function_3d : M::Function
+      @vertex_function_3d ||= begin
+        entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
+        @device.new_library(metal_source(entry)).new_function(entry.metal_function)
+      end
+    end
+
+    private def vertex_descriptor_3d : M::VertexDescriptor
+      descriptor = M::VertexDescriptor.new
+      VERTEX_STRIDES_3D.each_with_index do |stride, location|
+        attribute = descriptor.attributes.object_at_indexed_subscript(location.to_u64)
+        attribute.format = VERTEX_FORMATS_3D[location]
+        attribute.offset = 0_u64
+        attribute.buffer_index = VERTEX_BUFFER_BASE_3D + location
+        layout = descriptor.layouts.object_at_indexed_subscript(VERTEX_BUFFER_BASE_3D + location)
+        layout.stride = stride
+        layout.step_function = M::VertexStepFunction::PerVertex
+        layout.step_rate = 1_u64
+      end
+      descriptor
     end
 
     private def make_depth_texture_3d(width : Int32, height : Int32) : Texture
@@ -607,8 +618,13 @@ module Garnet::Metal::Execution
       @scene_depth_textures_3d.clear
       @dummy_depth_texture_3d.try(&.close)
       @dummy_depth_texture_3d = nil
-      @palette_ring.each { |(buf, _, _)| buf.close }
-      @palette_ring.clear
+      @uniform_ring_3d.each { |(buffer, _, _)| buffer.close }
+      @uniform_ring_3d.clear
+      @vertex_function_3d.try(&.close)
+      @vertex_function_3d = nil
+      @zero_vertices_3d.try(&.close)
+      @zero_vertices_3d = nil
+      @zero_vertices_size_3d = 0
       @samplers_3d.each_value(&.close)
       @material_shaders_3d.each_value(&.close)
       @material_shaders_3d.clear

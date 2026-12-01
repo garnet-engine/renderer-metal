@@ -1,0 +1,5 @@
+{
+  "namespace": "MetalSpecShaders",
+  "crystal": "..",
+  "programs": ["parameter_color.slang", "left_cutout.slang"]
+}

@@ -39,10 +39,11 @@ GPU-resident `Graphics::Texture` that can be presented or used in 2D composition
 The shared `Renderer#render(frame)` path takes per-material textures and
 fragment programs, lighting, shadows, instancing and skinning on Metal.
 See the [shared 3D contract](../graphics/README.md#depth-tested-scenes)
-for material and binding details. `Renderer#compile_3d_shader` also accepts
-a Metal fragment for the standalone `render_3d` entry point. Keep an
-explicitly compiled shader on its creating renderer and close it when
-finished.
+for material and binding details. Meshes draw with the Metal Shading
+Language that `garnet shaders build` generates from the shared Slang
+programs (`Graphics::Shaders::Mesh3D` and each material's `Fragment3D`): one
+per-draw `Draw3D` uniform buffer from a reused ring, a vertex descriptor for
+the mesh streams, and textures and samplers at the reflected bindings.
 
 [Waystone Lab](../example-waystone-lab/scene.cr) is an iOS
 verification fixture for 3D scenery and a depth-tested 2D character.
