@@ -1,0 +1,5 @@
+# Generated shader outputs are compared byte for byte (`garnet shaders build
+# --check`) and embedded with read_file, so keep LF line endings on every
+# platform, and never convert SPIR-V.
+* text=auto eol=lf
+*.spv binary
