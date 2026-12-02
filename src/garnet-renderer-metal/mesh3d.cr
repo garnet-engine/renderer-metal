@@ -40,7 +40,7 @@ module Garnet::Metal
         outline_scale: frame.outline_scale, edges: frame.edges.try { |edges| {edges, frame.inverse_view_projection} },
         ssao: frame.ssao.try { |ssao| {ssao, frame.inverse_view_projection} },
         clip_plane: frame.clip_plane_uniform, flip_cull: frame.flip_cull?,
-        cascade_shadow: cascades, destination: destination)
+        cascade_shadow: cascades, destination: destination, msaa: frame.msaa)
     end
 
     def render_3d(draws : Enumerable(Graphics::Draw3D), target : Graphics::RenderTarget,
@@ -54,8 +54,13 @@ module Garnet::Metal
                   clip_plane : StaticArray(Float32, 4) = StaticArray[0_f32, 0_f32, 0_f32, 0_f32],
                   flip_cull : Bool = false,
                   cascade_shadow : Array(Float32)? = nil,
-                  destination : Graphics::Texture? = nil) : Graphics::Texture
+                  destination : Graphics::Texture? = nil, msaa : Int32 = 1) : Graphics::Texture
       check
+      unless Graphics::RenderTarget::MSAA_COUNTS.includes?(msaa)
+        raise ArgumentError.new("MSAA sample count must be 1, 2, 4 or 8")
+      end
+      # Depth frames never multisample: a resolve would average encoded depth.
+      samples = output.depth? ? 1 : @device.supported_msaa_3d(msaa)
       raise ArgumentError.new("3D camera matrix must be finite") unless view_projection.all?(&.finite?)
       outline_scale = outline_scale.to_f32
       raise ArgumentError.new("Expected a finite nonnegative 3D outline scale") unless outline_scale.finite? && outline_scale >= 0
@@ -133,7 +138,7 @@ module Garnet::Metal
           split = phases[0].size
           dest_handle = destination.try { |value| prepare(value).handle }
           handle = @device.render_3d(target.width, target.height, clear, target.format, edges: !edges.nil?, ssao: !ssao.nil?,
-            scene_depth: needs_scene_depth, destination: dest_handle) do |encoder, phase|
+            scene_depth: needs_scene_depth, destination: dest_handle, samples: samples) do |encoder, phase|
             if phase == 3
               style, inverse = ssao.not_nil!
               @device.draw_ssao_raw_3d(encoder, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes)
@@ -142,12 +147,12 @@ module Garnet::Metal
             if phase == 1
               if ao = ssao
                 style, inverse = ao
-                @device.draw_ssao_blur_3d(encoder, target.format, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes)
+                @device.draw_ssao_blur_3d(encoder, target.format, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes, samples)
               end
               if edge = edges
                 style, inverse = edge
                 block = style.uniforms(inverse, eye, outline_scale, target.width, target.height, -1_f32)
-                @device.draw_edges_3d(encoder, target.format, block.bytes)
+                @device.draw_edges_3d(encoder, target.format, block.bytes, samples)
               end
               next
             end
@@ -156,7 +161,7 @@ module Garnet::Metal
               next if (phase == 0) != (i < split)
               program = output.color? ? batch.draw.material.program : nil
               buffer = uniform_buffer.not_nil!
-              @device.draw_3d(encoder, batch, @device.shader_3d(program, target.format), streams, indices, texture.handle, maps,
+              @device.draw_3d(encoder, batch, @device.shader_3d(program, target.format, samples), streams, indices, texture.handle, maps,
                 {buffer, offset.to_u64}, parameter_offset.try { |start| {buffer, start.to_u64} }, flip_cull: flip_cull)
             end
           end
