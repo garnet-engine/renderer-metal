@@ -347,7 +347,15 @@ module Garnet::Metal
       source.native
     end
 
+    # Whether this device samples *format* natively. Textures in other
+    # formats are decoded to RGBA8 on the CPU when prepared.
+    def supports?(format : Graphics::TextureFormat) : Bool
+      check
+      @device.supports?(format)
+    end
+
     private def prepare_source(source : Content::Source, resource) : NativeTexture
+      return prepare_levels(resource) if resource.layout
       decoder = resource.decoder || raise ArgumentError.new("Byte content requires an image decoder")
       image = source.open { |io| decoder.decode(io) }
       info = Graphics::ImageInfo.new(image.width, image.height, image.row_stride, image.color_space, image.alpha_mode)
@@ -359,6 +367,15 @@ module Garnet::Metal
       end
       handle = @device.upload_texture(image.width, image.height, image.color_space.srgb?, bytes, resource.mip_levels)
       track(handle, info)
+    end
+
+    # Uploads a precomputed texture's stored levels (block-compressed or
+    # half-float), decoding them to RGBA8 first when the device lacks the
+    # format.
+    private def prepare_levels(resource : Graphics::TextureResource) : NativeTexture
+      data = Graphics.upload_data(resource) { |format| @device.supports?(format) }
+      handle = @device.upload_levels(data.format, resource.info.color_space.srgb?, data.width, data.height, data.levels)
+      track(handle, resource.info)
     end
 
     private def upload(stream : Graphics::Stream(T), cache) : Execution::Buffer forall T

@@ -143,6 +143,95 @@ module Garnet::Metal::Execution
       raise error
     end
 
+    # Whether the device samples *format*: BCn on Macs (and iOS GPUs that
+    # report BC support), ASTC on Apple-family GPUs (Apple silicon, not
+    # Intel Macs), RGBA8 and RGBA16F everywhere.
+    def supports?(format : Graphics::TextureFormat) : Bool
+      return true unless format.compressed?
+      if format.astc?
+        @astc ||= @device.supports_family(M::GPUFamily::Apple2) ? 1 : 0
+        return @astc == 1
+      end
+      @bc ||= @device.supports_family(M::GPUFamily::Mac2) || @device.supports_bc_texture_compression ? 1 : 0
+      @bc == 1
+    end
+
+    @astc : Int32?
+    @bc : Int32?
+
+    # Creates a texture in *format* (sRGB per *srgb* where the format has
+    # an sRGB variant) and uploads each of *levels*, tightly packed rows of
+    # texels or blocks, largest first.
+    def upload_levels(format : Graphics::TextureFormat, srgb : Bool, width : Int32, height : Int32, levels : Array(Bytes)) : Texture
+      M.autoreleasepool do
+        check
+        raise ArgumentError.new("Texture extent exceeds Metal baseline limit") unless 0 < width <= 16384 && 0 < height <= 16384
+        descriptor = M::TextureDescriptor.new
+        descriptor.texture_type = M::TextureType::Type2D
+        descriptor.width = width.to_u64
+        descriptor.height = height.to_u64
+        descriptor.pixel_format = Device.pixel_format(format, srgb)
+        descriptor.mipmap_level_count = levels.size.to_u64
+        descriptor.storage_mode = M::StorageMode::Private
+        descriptor.usage = M::TextureUsage::ShaderRead
+        output = Texture.new(self, @device.new_texture(descriptor), width, height, levels.size)
+        begin
+          stage_levels(output, format, levels)
+          output
+        rescue error
+          output.close
+          raise error
+        end
+      end
+    end
+
+    private def stage_levels(output : Texture, format : Graphics::TextureFormat, levels : Array(Bytes)) : Nil
+      staging = @device.new_buffer(levels.sum(0_i64) { |level| (level.size + 255) & ~255 }.to_u64)
+      begin
+        offsets = [] of Int64
+        cursor = 0_i64
+        levels.each do |level|
+          offsets << cursor
+          staging.write(level, cursor)
+          cursor += (level.size + 255) & ~255
+        end
+        blit do |encoder|
+          levels.each_with_index do |level, index|
+            level_width, level_height = {output.width >> index, 1}.max, {output.height >> index, 1}.max
+            row = ((level_width + format.block_width - 1) // format.block_width) * format.block_bytes
+            encoder.copy_from_buffer_source_offset_source_bytes_per_row_source_bytes_per_image_source_size_to_texture_destination_slice_destination_level_destination_origin(
+              staging, offsets[index].to_u64, row.to_u64, level.size.to_u64, size(level_width, level_height), output.handle,
+              0_u64, index.to_u64, M::Origin.new(x: 0_u64, y: 0_u64))
+          end
+        end
+      ensure
+        staging.close
+      end
+    end
+
+    # The Metal pixel format of *format*, its sRGB variant when *srgb* and
+    # the format has one.
+    def self.pixel_format(format : Graphics::TextureFormat, srgb : Bool) : M::PixelFormat
+      case format
+      when .rgba8?    then srgb ? M::PixelFormat::RGBA8Unorm_sRGB : M::PixelFormat::RGBA8Unorm
+      when .rgba16_f? then M::PixelFormat::RGBA16Float
+      when .bc1?      then srgb ? M::PixelFormat::BC1_RGBA_sRGB : M::PixelFormat::BC1_RGBA
+      when .bc3?      then srgb ? M::PixelFormat::BC3_RGBA_sRGB : M::PixelFormat::BC3_RGBA
+      when .bc4?      then M::PixelFormat::BC4_RUnorm
+      when .bc5?      then M::PixelFormat::BC5_RGUnorm
+      when .bc7?      then srgb ? M::PixelFormat::BC7_RGBAUnorm_sRGB : M::PixelFormat::BC7_RGBAUnorm
+      else                 astc_pixel_format(format, srgb)
+      end
+    end
+
+    private ASTC_SRGB = [186, 187, 188, 189, 190, 192, 193, 194, 195, 196, 197, 198, 199, 200]
+
+    private def self.astc_pixel_format(format : Graphics::TextureFormat, srgb : Bool) : M::PixelFormat
+      index = format.value - Graphics::TextureFormat::ASTC4x4.value
+      # LDR formats are their sRGB counterparts + 18 (204 is ASTC_4x4_LDR).
+      M::PixelFormat.new((ASTC_SRGB[index] + (srgb ? 0 : 18)).to_u64)
+    end
+
     def dynamic_texture(width : Int32, height : Int32, srgb : Bool, levels = 1) : Texture
       M.autoreleasepool do
         check
