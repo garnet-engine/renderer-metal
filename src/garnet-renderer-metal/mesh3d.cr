@@ -136,30 +136,18 @@ module Garnet::Metal
             scene_depth: needs_scene_depth, destination: dest_handle) do |encoder, phase|
             if phase == 3
               style, inverse = ssao.not_nil!
-              settings = style.settings
-              values = StaticArray[eye.x, eye.y, eye.z, style.samples.to_f32,
-                settings[0], settings[1], settings[2], settings[3],
-                1_f32 / target.width, 1_f32 / target.height, 0_f32, 0_f32]
-              @device.draw_ssao_raw_3d(encoder, inverse, values)
+              @device.draw_ssao_raw_3d(encoder, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes)
               next
             end
             if phase == 1
               if ao = ssao
                 style, inverse = ao
-                settings = style.settings
-                values = StaticArray[eye.x, eye.y, eye.z, style.samples.to_f32,
-                  settings[0], settings[1], settings[2], settings[3],
-                  1_f32 / target.width, 1_f32 / target.height, 0_f32, 0_f32]
-                @device.draw_ssao_blur_3d(encoder, target.format, inverse, values)
+                @device.draw_ssao_blur_3d(encoder, target.format, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes)
               end
               if edge = edges
                 style, inverse = edge
-                eye_at = eye
-                settings = style.settings(outline_scale)
-                color = style.premultiplied
-                values = StaticArray[eye_at.x, eye_at.y, eye_at.z, style.depth_step, settings[0], settings[1], settings[2], settings[3],
-                  color[0], color[1], color[2], color[3], 1_f32 / target.width, 1_f32 / target.height, 0_f32, 0_f32]
-                @device.draw_edges_3d(encoder, target.format, inverse, values)
+                block = style.uniforms(inverse, eye, outline_scale, target.width, target.height, -1_f32)
+                @device.draw_edges_3d(encoder, target.format, block.bytes)
               end
               next
             end
