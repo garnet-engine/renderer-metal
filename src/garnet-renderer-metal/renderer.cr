@@ -207,18 +207,9 @@ module Garnet::Metal
         prepared.each do |entry|
           draw, positions, uvs, indices, native, mask_native, vertex_tint = entry
           material = draw.material
-          region = material.region
-          info = native.info
-          params = @draw_scratch
-          params.clear
-          16.times { |k| params << draw.transform.unsafe_fetch(k) }
-          params << region.x.to_f32 / info.width << region.y.to_f32 / info.height
-          params << region.width.to_f32 / info.width << region.height.to_f32 / info.height
-          params << material.tint.red << material.tint.green << material.tint.blue << material.tint.alpha
-          params << (region.rotated ? 1_f32 : 0_f32) << (info.alpha_mode.premultiplied? ? 1_f32 : 0_f32)
-          params << (material.mask.try(&.shader_mode) || 0_f32) << (mask_native.try(&.info.alpha_mode.premultiplied?) ? 1_f32 : 0_f32)
+          uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !vertex_tint.nil?)
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
-            native.handle, params, sampler_2d(material, native), mask_native.try(&.handle), paint_parameters(material), vertex_tint.try(&.handle), draw.blend)
+            native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint.try(&.handle), draw.blend)
         end
         @device.end_render
         if destination
@@ -291,124 +282,8 @@ module Garnet::Metal
       @closed = true
     end
 
-    # Native uniform layout: metadata, geometry, two affine rows, sixteen
-    # straight colors and packed stop offsets, followed by pattern and effect data.
-    private def paint_parameters(material : Graphics::Material) : Array(Float32)
-      data = gradient_parameters(material.gradient)
-      case effect = material.effect
-      when Graphics::ToneMap
-        data[116] = 5_f32
-        data[117] = effect.exposure
-        data[118] = effect.mode.value.to_f32
-      when Graphics::Vignette
-        data[116] = 11_f32
-        data[117] = effect.intensity
-        data[118] = effect.smoothness
-        data[119] = effect.roundness
-        data[120] = effect.color.red
-        data[121] = effect.color.green
-        data[122] = effect.color.blue
-      when Graphics::Antialias
-        data[116] = 6_f32
-      when Graphics::BlendPass
-        raise ArgumentError.new("Blend passes cannot have a coverage mask") if material.mask
-        data[116] = 3_f32
-        data[117] = effect.mode.value.to_f32
-      when Graphics::DisplacementPass
-        raise ArgumentError.new("Displacement passes cannot have a coverage mask") if material.mask
-        data[116] = 4_f32
-        data[117] = effect.red.x
-        data[118] = effect.red.y
-        data[119] = effect.green.x
-        data[120] = effect.green.y
-      when Graphics::ColorMatrix
-        data[116] = 1_f32
-        data[120, 20] = effect.values
-      when Graphics::BlurPass
-        data[116] = 2_f32
-        data[117] = effect.sigma
-        data[118] = effect.horizontal? ? 1_f32 : 0_f32
-      when Graphics::BloomExtractPass
-        data[116] = 7_f32
-        data[117] = effect.threshold
-        data[118] = effect.knee
-      when Graphics::BloomCombinePass
-        raise ArgumentError.new("Bloom passes cannot have a coverage mask") if material.mask
-        data[116] = 8_f32
-        data[117] = effect.intensity
-      when Graphics::DepthOfField
-        raise ArgumentError.new("Depth-of-field passes cannot have a coverage mask") if material.mask
-        data[116] = 9_f32
-        data[117] = effect.focus_distance
-        data[118] = effect.focus_range
-        data[119] = effect.near
-        data[120] = effect.far
-        data[121] = effect.near_radius
-        data[122] = effect.far_radius
-        data[123] = effect.orthographic? ? 1_f32 : 0_f32
-      when Graphics::ColorLUT
-        raise ArgumentError.new("Color LUT passes cannot have a coverage mask") if material.mask
-        data[116] = 10_f32
-        data[117] = effect.size.to_f32
-        data[118] = effect.intensity
-        data[119] = effect.srgb_input? ? 1_f32 : 0_f32
-      when Nil
-      else
-        raise ArgumentError.new("Unsupported material effect #{effect.class}")
-      end
-      if pattern = material.pattern
-        region = pattern.region
-        t = pattern.transform
-        data[96, 4] = [pattern.width, pattern.height, pattern.extend_x.value.to_f32, pattern.extend_y.value.to_f32]
-        data[100, 4] = [t.a, t.c, t.e, 0_f32]
-        data[104, 4] = [t.b, t.d, t.f, 0_f32]
-        data[108, 4] = [region.original_width.to_f32, region.original_height.to_f32, region.trim_x.to_f32, region.trim_y.to_f32]
-        data[112, 4] = [region.texture.width.to_f32, region.texture.height.to_f32, 1_f32, pattern.sampler.filter.linear? ? 1_f32 : 0_f32]
-      end
-      data
-    end
-
-    # Paint uniforms are copied into the encoder as each draw is encoded, so
-    # one scratch array serves every draw (and no draw allocates its own).
-    @paint_scratch = Array(Float32).new(140, 0_f32)
-    @draw_scratch = Array(Float32).new(28, 0_f32)
-
-    private def gradient_parameters(gradient : Graphics::Gradient?) : Array(Float32)
-      data = @paint_scratch
-      data.fill(0_f32)
-      return data unless gradient
-      stops = gradient.stops
-      raise ArgumentError.new("This renderer supports at most 16 gradient stops") if stops.size > 16
-      data[1] = gradient.spread.value.to_f32
-      data[2] = stops.size.to_f32
-      data[3] = gradient.interpolation.value.to_f32
-      case gradient
-      when Graphics::LinearGradient
-        data[0] = 1_f32
-        data[4, 4] = [gradient.x0, gradient.y0, gradient.x1, gradient.y1]
-      when Graphics::TwoCircleGradient
-        data[0] = 3_f32
-        data[4, 4] = [gradient.x1, gradient.y1, gradient.radius1, gradient.radius0]
-      when Graphics::RadialGradient
-        data[0] = 2_f32
-        data[4, 4] = [gradient.x, gradient.y, gradient.radius, 0_f32]
-      else
-        raise ArgumentError.new("Unsupported gradient type")
-      end
-      t = gradient.transform
-      data[8, 4] = [t.a, t.c, t.e, 0_f32]
-      data[12, 4] = [t.b, t.d, t.f, 0_f32]
-      if gradient.is_a?(Graphics::TwoCircleGradient)
-        data[11] = gradient.x0
-        data[15] = gradient.y0
-      end
-      stops.each_with_index do |stop, i|
-        c = stop.color
-        data[16 + i*4, 4] = [c.red, c.green, c.blue, c.alpha]
-        data[80 + i] = stop.offset
-      end
-      data
-    end
+    # Metal maps clip depth to [0, w] with NDC y up, like OpenGL's rows.
+    @uniforms_2d = Graphics::Draw2DUniforms.new(zero_to_one_depth: true)
 
     private def check
       raise Graphics::ClosedError.new("Renderer is closed") if @closed
