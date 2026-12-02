@@ -405,7 +405,7 @@ module Garnet::Metal::Execution
     # Sets the pipeline's rasterization sample count, which must match its
     # attachments' (metal.cr does not wrap `rasterSampleCount`).
     private def raster_samples_3d(descriptor : M::RenderPipelineDescriptor, samples : Int32) : Nil
-      descriptor.send("setRasterSampleCount:", Void, samples.to_u64) if samples > 1
+      descriptor.send("setRasterSampleCount:", Nil, samples.to_u64) if samples > 1
     end
 
     private def msaa_color_3d(width : Int32, height : Int32, samples : Int32, format : Graphics::ColorFormat) : Texture
