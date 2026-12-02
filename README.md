@@ -56,6 +56,18 @@ depth and resolves sample 0 into the single-sampled depth texture they sample
 [Waystone Lab](../example-waystone-lab/scene.cr) is an iOS
 verification fixture for 3D scenery and a depth-tested 2D character.
 
+## Compressed and HDR textures
+
+Precomputed textures (KTX2 files from the texture importer, `.hdr`/`.exr`
+environment maps; see [graphics](../graphics/README.md#compressed-and-hdr-textures))
+upload their stored mip levels in their own pixel format: `BC1`-`BC7` on
+every Mac (and iOS GPUs reporting `supportsBCTextureCompression`), every
+ASTC LDR block size on Apple-family GPUs (Apple silicon and iOS), and
+`RGBA16Float` for HDR data. `renderer.supports?(format)` reports this; a
+format the device lacks (ASTC on Intel Macs) is decoded to RGBA8 on the CPU
+instead of failing. `spec/texture_formats_spec.cr` draws each format's mip
+levels and compares them with their CPU decoding.
+
 ## Build and verification
 
 Building the examples requires macOS, Crystal 1.19.1+, Xcode and a Metal-capable device. The renderer compiles its shaders at runtime. The AppKit example builds its own window bridge, and the [iPhone example](../engine/README.md#waystone-lab-for-iphone) uses UIKit and CAMetalLayer.
