@@ -45,6 +45,14 @@ programs (`Graphics::Shaders::Mesh3D` and each material's `Fragment3D`): one
 per-draw `Draw3D` uniform buffer from a reused ring, a vertex descriptor for
 the mesh streams, and textures and samplers at the reflected bindings.
 
+A target with `RenderTarget#msaa` above 1 renders into multisampled color
+and `Depth32Float` textures, with pipelines built for that sample count. The
+last pass resolves color into the returned texture (`MultisampleResolve`). When
+SSAO, edge lines or soft materials read depth, the opaque pass stores its
+depth and resolves sample 0 into the single-sampled depth texture they sample
+(`StoreAndMultisampleResolve`). Counts the device lacks
+(`supportsTextureSampleCount:`) are lowered to the largest one it supports.
+
 [Waystone Lab](../example-waystone-lab/scene.cr) is an iOS
 verification fixture for 3D scenery and a depth-tested 2D character.
 

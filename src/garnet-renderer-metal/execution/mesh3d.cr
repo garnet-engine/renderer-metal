@@ -19,11 +19,12 @@ module Garnet::Metal::Execution
   end
 
   class Device
-    @edge_pipelines_3d = {} of Graphics::ColorFormat => M::RenderPipelineState
+    # Screen-pass and mesh pipelines by color format and sample count.
+    @edge_pipelines_3d = {} of Tuple(Graphics::ColorFormat, Int32) => M::RenderPipelineState
     @ssao_raw_pipeline_3d : M::RenderPipelineState?
-    @ssao_blur_pipelines_3d = {} of Graphics::ColorFormat => M::RenderPipelineState
+    @ssao_blur_pipelines_3d = {} of Tuple(Graphics::ColorFormat, Int32) => M::RenderPipelineState
     @ssao_textures_3d = {} of Tuple(Int32, Int32) => Texture
-    @default_shaders_3d = {} of Graphics::ColorFormat => Shader3D
+    @default_shaders_3d = {} of Tuple(Graphics::ColorFormat, Int32) => Shader3D
     @depth_state_3d : M::DepthStencilState?
     @read_depth_state_3d : M::DepthStencilState?
     @depth_textures_3d = {} of Tuple(Int32, Int32) => Texture
@@ -33,7 +34,11 @@ module Garnet::Metal::Execution
     @active_scene_depth_3d : Texture?
     @active_ssao_3d : Texture?
     @samplers_3d = {} of Graphics::Sampler3D => M::SamplerState
-    @material_shaders_3d = {} of Tuple(Graphics::Fragment3D, Graphics::ColorFormat) => Shader3D
+    @material_shaders_3d = {} of Tuple(Graphics::Fragment3D, Graphics::ColorFormat, Int32) => Shader3D
+    # Multisampled color attachments by extent, sample count and format, and
+    # multisampled depth attachments by extent and sample count.
+    @msaa_colors_3d = {} of Tuple(Int32, Int32, Int32, Graphics::ColorFormat) => Texture
+    @msaa_depths_3d = {} of Tuple(Int32, Int32, Int32) => Texture
     @vertex_function_3d : M::Function?
     @zero_vertices_3d : M::Buffer?
     @zero_vertices_size_3d = 0
@@ -49,14 +54,21 @@ module Garnet::Metal::Execution
     # Constant-buffer offsets must be 256-byte aligned.
     UNIFORM_ALIGNMENT_3D = 256
 
-    # The pipelines of fragment *program* (the built-in mesh3d fragment when nil) for *format*.
-    def shader_3d(program : Graphics::Fragment3D?, format : Graphics::ColorFormat) : Shader3D
+    # The pipelines of fragment *program* (the built-in mesh3d fragment when
+    # nil) for *format* and *samples* per pixel.
+    def shader_3d(program : Graphics::Fragment3D?, format : Graphics::ColorFormat, samples : Int32 = 1) : Shader3D
       if program
-        @material_shaders_3d[{program, format}] ||= make_3d_shader(metal_source(program), program.metal_function, format)
+        @material_shaders_3d[{program, format, samples}] ||= make_3d_shader(metal_source(program), program.metal_function, format, samples)
       else
         entry = Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT
-        @default_shaders_3d[format] ||= make_3d_shader(metal_source(entry), entry.metal_function, format)
+        @default_shaders_3d[{format, samples}] ||= make_3d_shader(metal_source(entry), entry.metal_function, format, samples)
       end
+    end
+
+    # The largest sample count no greater than *requested* that this device
+    # renders color and depth attachments with.
+    def supported_msaa_3d(requested : Int32) : Int32
+      Graphics::RenderTarget.supported_msaa(requested) { |count| @device.supports_texture_sample_count(count.to_u64) }
     end
 
     private def metal_source(program) : String
@@ -66,8 +78,13 @@ module Garnet::Metal::Execution
     # Encodes one 3D pass, or with *edges* / *ssao* multiple phases: opaque
     # draws (0), optional raw SSAO into scratch (3), screen-space depth overlays
     # (1), then remaining outline/blended draws (2).
+    #
+    # With *samples* above 1, the phases draw into multisampled color and
+    # depth attachments: the last phase resolves color into the output, and
+    # the opaque phase resolves depth into the single-sampled texture that
+    # SSAO, edge lines and scene-depth reads sample.
     def render_3d(width : Int32, height : Int32, clear : Garnet::Color, format : Graphics::ColorFormat,
-                  edges = false, ssao = false, scene_depth = false, destination : Texture? = nil,
+                  edges = false, ssao = false, scene_depth = false, destination : Texture? = nil, samples : Int32 = 1,
                   & : M::RenderCommandEncoder, Int32 ->) : Texture
       M.autoreleasepool do
         check
@@ -83,6 +100,8 @@ module Garnet::Metal::Execution
           scene_depth_texture = scene_depth ? scene_depth_texture_3d(width, height) : dummy_depth_texture_3d
           depth_read = edges || ssao || scene_depth
           ao_texture = ssao ? ssao_texture_3d(width, height) : nil
+          msaa_color = samples > 1 ? msaa_color_3d(width, height, samples, format) : nil
+          msaa_depth = samples > 1 ? msaa_depth_3d(width, height, samples) : nil
           @active_depth_3d = depth_texture
           @active_scene_depth_3d = scene_depth_texture
           @active_ssao_3d = ao_texture
@@ -111,6 +130,11 @@ module Garnet::Metal::Execution
               color.texture = output.handle
               color.load_action = phase == 0 ? M::LoadAction::Clear : M::LoadAction::Load
               color.store_action = M::StoreAction::Store
+              if multisampled = msaa_color
+                color.texture = multisampled.handle
+                color.resolve_texture = output.handle
+                color.store_action = phase == phases.last ? M::StoreAction::MultisampleResolve : M::StoreAction::Store
+              end
               color.clear_color = M::ClearColor.new(red: (clear.red * clear.alpha).to_f64,
                 green: (clear.green * clear.alpha).to_f64, blue: (clear.blue * clear.alpha).to_f64, alpha: clear.alpha.to_f64)
             end
@@ -120,6 +144,14 @@ module Garnet::Metal::Execution
               depth.load_action = phase == 0 ? M::LoadAction::Clear : M::LoadAction::Load
               depth.store_action = depth_read && phase == 0 ? M::StoreAction::Store : M::StoreAction::DontCare
               depth.clear_depth = 1.0
+              if multisampled = msaa_depth
+                depth.texture = multisampled.handle
+                if depth_read && phase == 0
+                  depth.store_action = M::StoreAction::StoreAndMultisampleResolve
+                  depth.resolve_texture = depth_texture.handle
+                  depth.depth_resolve_filter = M::MultisampleDepthResolveFilter::Sample0
+                end
+              end
             end
             encoder = command.render_command_encoder_with_descriptor(pass).not_nil!
             begin
@@ -213,9 +245,9 @@ module Garnet::Metal::Execution
 
     # Draws the edge lines in phase 1 of `#render_3d`; *uniforms* is the
     # packed `EdgeUniforms` block.
-    def draw_edges_3d(encoder : M::RenderCommandEncoder, format : Graphics::ColorFormat, uniforms : Bytes) : Nil
-      pipeline = @edge_pipelines_3d[format] ||= screen_pipeline_3d(EdgeShaders::EDGES_VERTEX, EdgeShaders::EDGES_FRAGMENT,
-        format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm, blend: true)
+    def draw_edges_3d(encoder : M::RenderCommandEncoder, format : Graphics::ColorFormat, uniforms : Bytes, samples : Int32 = 1) : Nil
+      pipeline = @edge_pipelines_3d[{format, samples}] ||= screen_pipeline_3d(EdgeShaders::EDGES_VERTEX, EdgeShaders::EDGES_FRAGMENT,
+        format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm, blend: true, samples: samples)
       encoder.set_render_pipeline_state(pipeline)
       encoder.set_cull_mode(M::CullMode::None)
       bind_screen_texture_3d(encoder, @active_depth_3d.not_nil!, EdgeShaders::BINDINGS["depthImage"])
@@ -236,9 +268,9 @@ module Garnet::Metal::Execution
     end
 
     # Blurs raw AO bilaterally and darkens the color attachment in phase 1.
-    def draw_ssao_blur_3d(encoder : M::RenderCommandEncoder, format : Graphics::ColorFormat, uniforms : Bytes) : Nil
-      pipeline = @ssao_blur_pipelines_3d[format] ||= screen_pipeline_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_BLUR_FRAGMENT,
-        format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm, blend: true)
+    def draw_ssao_blur_3d(encoder : M::RenderCommandEncoder, format : Graphics::ColorFormat, uniforms : Bytes, samples : Int32 = 1) : Nil
+      pipeline = @ssao_blur_pipelines_3d[{format, samples}] ||= screen_pipeline_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_BLUR_FRAGMENT,
+        format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm, blend: true, samples: samples)
       encoder.set_render_pipeline_state(pipeline)
       encoder.set_cull_mode(M::CullMode::None)
       bind_screen_texture_3d(encoder, @active_depth_3d.not_nil!, SsaoShaders::BINDINGS["depthImage"])
@@ -248,10 +280,11 @@ module Garnet::Metal::Execution
     end
 
     # A full-screen pass pipeline from generated entries, optionally blending
-    # premultiplied output over the color attachment.
-    private def screen_pipeline_3d(vertex, fragment, pixel_format : M::PixelFormat, blend : Bool) : M::RenderPipelineState
+    # premultiplied output over the color attachment, for *samples* per pixel.
+    private def screen_pipeline_3d(vertex, fragment, pixel_format : M::PixelFormat, blend : Bool, samples : Int32 = 1) : M::RenderPipelineState
       M.autoreleasepool do
         descriptor = M::RenderPipelineDescriptor.new
+        raster_samples_3d(descriptor, samples)
         descriptor.vertex_function = @device.new_library(metal_source(vertex)).new_function(vertex.metal_function)
         descriptor.fragment_function = @device.new_library(metal_source(fragment)).new_function(fragment.metal_function)
         attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
@@ -334,11 +367,12 @@ module Garnet::Metal::Execution
       encoder.set_fragment_sampler_state_at_index(sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)), bindings["specularImage"].to_u64)
     end
 
-    private def make_3d_shader(source : String, fragment : String, format : Graphics::ColorFormat) : Shader3D
+    private def make_3d_shader(source : String, fragment : String, format : Graphics::ColorFormat, samples : Int32) : Shader3D
       check
       M.autoreleasepool do
         library = @device.new_library(source)
         descriptor = M::RenderPipelineDescriptor.new
+        raster_samples_3d(descriptor, samples)
         descriptor.vertex_function = vertex_function_3d
         descriptor.fragment_function = library.new_function(fragment)
         descriptor.vertex_descriptor = vertex_descriptor_3d
@@ -366,6 +400,50 @@ module Garnet::Metal::Execution
           raise error
         end
       end
+    end
+
+    # Sets the pipeline's rasterization sample count, which must match its
+    # attachments' (metal.cr does not wrap `rasterSampleCount`).
+    private def raster_samples_3d(descriptor : M::RenderPipelineDescriptor, samples : Int32) : Nil
+      descriptor.send("setRasterSampleCount:", Void, samples.to_u64) if samples > 1
+    end
+
+    private def msaa_color_3d(width : Int32, height : Int32, samples : Int32, format : Graphics::ColorFormat) : Texture
+      key = {width, height, samples, format}
+      if existing = @msaa_colors_3d[key]?
+        return existing
+      end
+      if @msaa_colors_3d.size >= 4
+        oldest = @msaa_colors_3d.first_key
+        @msaa_colors_3d.delete(oldest).try(&.close)
+      end
+      pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
+      @msaa_colors_3d[key] = make_msaa_texture_3d(width, height, samples, pixel_format)
+    end
+
+    private def msaa_depth_3d(width : Int32, height : Int32, samples : Int32) : Texture
+      key = {width, height, samples}
+      if existing = @msaa_depths_3d[key]?
+        return existing
+      end
+      if @msaa_depths_3d.size >= 4
+        oldest = @msaa_depths_3d.first_key
+        @msaa_depths_3d.delete(oldest).try(&.close)
+      end
+      @msaa_depths_3d[key] = make_msaa_texture_3d(width, height, samples, M::PixelFormat::Depth32Float)
+    end
+
+    # A multisampled render-target-only texture; passes resolve it rather than sample it.
+    private def make_msaa_texture_3d(width : Int32, height : Int32, samples : Int32, pixel_format : M::PixelFormat) : Texture
+      descriptor = M::TextureDescriptor.new
+      descriptor.texture_type = M::TextureType::Type2DMultisample
+      descriptor.width = width.to_u64
+      descriptor.height = height.to_u64
+      descriptor.sample_count = samples.to_u64
+      descriptor.pixel_format = pixel_format
+      descriptor.storage_mode = M::StorageMode::Private
+      descriptor.usage = M::TextureUsage::RenderTarget
+      Texture.new(self, @device.new_texture(descriptor), width, height)
     end
 
     private def vertex_function_3d : M::Function
@@ -492,6 +570,10 @@ module Garnet::Metal::Execution
       @scene_depth_textures_3d.clear
       @dummy_depth_texture_3d.try(&.close)
       @dummy_depth_texture_3d = nil
+      @msaa_colors_3d.each_value(&.close)
+      @msaa_colors_3d.clear
+      @msaa_depths_3d.each_value(&.close)
+      @msaa_depths_3d.clear
       @uniform_ring_3d.each { |(buffer, _, _)| buffer.close }
       @uniform_ring_3d.clear
       @vertex_function_3d.try(&.close)

@@ -276,3 +276,56 @@ describe "Metal 3D rendering" do
     end
   end
 end
+
+describe "Metal 3D multisampling" do
+  it "multisamples 3D frames at 4x and resolves depth for SSAO, edge lines and soft depth" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      matrix = Garnet::Math::Mat4
+      stream = G::Stream(Float32)
+      channel = ->(image : G::Image, offset : Int32) do
+        (0...image.height).flat_map { |y| (0...image.width).map { |x| image.pixels[y * image.row_stride + x * 4 + offset].to_i } }
+      end
+      ortho = matrix.orthographic(2_f32, 2_f32, 0.1_f32, 20_f32)
+      tilted = matrix.identity.translate(0_f32, 0_f32, -2_f32).rotate_z(0.37_f32).translate(-0.5_f32, 0.5_f32, 0_f32)
+      quad = G::Draw3D.new(G::Mesh3D::PLANE, tilted, material: G::Material3D.new(unlit: true))
+      hard, smooth = {1, 4}.map do |msaa|
+        channel.call(renderer.readback(renderer.render(G::Frame3D.new([quad], ortho, G::RenderTarget.new(32, 32, msaa: msaa)))), 3)
+      end
+      hard.all? { |alpha| alpha == 0 || alpha == 255 }.should be_true
+      smooth.count { |alpha| 0 < alpha < 255 }.should be > 20
+      smooth.zip(hard).count { |multi, single| (multi == 0 || multi == 255) && multi != single }.should eq(0)
+
+      # SSAO and edge lines over a floor meeting a wall read a resolve of the multisampled depth.
+      eye = Garnet::Math::Vec3.new(0_f32, 1.5_f32, 1_f32)
+      camera = matrix.perspective((Math::PI / 3).to_f32, 1_f32, 0.2_f32, 30_f32) *
+               matrix.look_at(eye, Garnet::Math::Vec3.new(0_f32, -0.5_f32, -4_f32), Garnet::Math::Vec3.new(0_f32, 1_f32, 0_f32))
+      indices = G::Stream(UInt32).new([0_u32, 1_u32, 2_u32, 0_u32, 2_u32, 3_u32])
+      floor = G::Mesh3D.new(stream.new([-8_f32, -1_f32, -4_f32, 8_f32, -1_f32, -4_f32, 8_f32, -1_f32, 2_f32, -8_f32, -1_f32, 2_f32]), indices)
+      wall = G::Mesh3D.new(stream.new([-8_f32, -1_f32, -4_f32, 8_f32, -1_f32, -4_f32, 8_f32, 5_f32, -4_f32, -8_f32, 5_f32, -4_f32]), indices)
+      white = G::Material3D.new(unlit: true)
+      scene = [G::Draw3D.new(floor, material: white), G::Draw3D.new(wall, material: white)]
+      ssao = G::SSAO3D.new(radius: 1.5_f32, intensity: 1.1_f32, bias: 0.03_f32, samples: 12)
+      edges = G::Edges3D.new(contour_pixels: 1, crease_pixels: 1, crease_angle: 45)
+      single, multi = {1, 4}.map do |msaa|
+        frame = G::Frame3D.new(scene, camera, G::RenderTarget.new(48, 48, msaa: msaa), Garnet::Color::BLACK, eye: eye, ssao: ssao, edges: edges)
+        channel.call(renderer.readback(renderer.render(frame)), 0)
+      end
+      multi.min.should be < 200
+      multi[48 * 6 + 24].should be > 240
+      (single.zip(multi).sum { |low, high| (low - high).abs } / single.size.to_f).should be < 8.0
+
+      # A soft blended quad feathers where it meets an opaque ramp, from resolved scene depth.
+      ramp = G::Draw3D.new(G::Mesh3D.new(stream.new([-2_f32, -2_f32, -2_f32, 2_f32, -2_f32, -8_f32, 2_f32, 2_f32, -8_f32, -2_f32, 2_f32, -2_f32]), indices),
+        material: G::Material3D.new(tint: Garnet::Color.new(0_f32, 0_f32, 1_f32, 1_f32), unlit: true))
+      soft = G::Draw3D.new(G::Mesh3D.new(stream.new([-2_f32, -2_f32, -3_f32, 2_f32, -2_f32, -3_f32, 2_f32, 2_f32, -3_f32, -2_f32, 2_f32, -3_f32]), indices),
+        material: G::Material3D.new(tint: Garnet::Color.new(1_f32, 0_f32, 0_f32, 1_f32), alpha: :blend, unlit: true, soft_depth: 2_f32))
+      feathered = channel.call(renderer.readback(renderer.render(G::Frame3D.new([ramp, soft], matrix.orthographic(4_f32, 4_f32, 0.1_f32, 20_f32),
+        G::RenderTarget.new(64, 64, msaa: 4), Garnet::Color::BLACK))), 0)
+      feathered[64 * 32 + 13].should be < 60
+      feathered[64 * 32 + 54].should eq(255)
+    ensure
+      renderer.close
+    end
+  end
+end
