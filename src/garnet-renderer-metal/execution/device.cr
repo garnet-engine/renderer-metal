@@ -1,5 +1,6 @@
 module Garnet::Metal::Execution
   alias M = ::Metal
+  private alias Draw2DShaders = Garnet::Graphics::Shaders::Draw2D
 
   abstract class Resource
     getter device : Device
@@ -49,13 +50,21 @@ module Garnet::Metal::Execution
 
   class Device
     # Default paint parameters for draws without a paint (read-only).
-    NO_PAINT = Array(Float32).new(140, 0_f32)
+    IMAGE_BINDING_2D = Draw2DShaders::BINDINGS["image"].to_u64
+    MASK_BINDING_2D  = Draw2DShaders::BINDINGS["maskImage"].to_u64
+    DRAW_BINDING_2D  = Draw2DShaders::BINDINGS["draw"].to_u64
+    TINT_BINDING_2D  = Draw2DShaders::BINDINGS["vertexTint"].to_u64
+    # Vertex streams follow the shader's buffer bindings.
+    VERTEX_BUFFER_BASE_2D = 16_u64
 
     getter? closed = false
     @owner = Thread.current
     @device : M::Device
     @queue : M::CommandQueue
-    @library : M::Library
+    @draw2d_vertex : M::Function
+    @draw2d_fragment : M::Function
+    @present_vertex : M::Function?
+    @present_fragment : M::Function?
     @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::DirectBlend) => M::RenderPipelineState
     @presentation_pipelines = {} of M::PixelFormat => M::RenderPipelineState
     @nearest : M::SamplerState
@@ -69,7 +78,8 @@ module Garnet::Metal::Execution
     def initialize
       @device = M::Device.default
       @queue = @device.new_command_queue.not_nil!
-      @library = @device.new_library({{ read_file("#{__DIR__}/../../../shaders/unlit.metal") }})
+      @draw2d_vertex = function_2d(Draw2DShaders::DRAW2D_VERTEX)
+      @draw2d_fragment = function_2d(Draw2DShaders::DRAW2D_FRAGMENT)
       setup_2d_pipelines(Graphics::ColorFormat::RGBA8)
       sampler = M::SamplerDescriptor.new
       sampler.s_address_mode = M::SamplerAddressMode::ClampToEdge
@@ -199,31 +209,34 @@ module Garnet::Metal::Execution
       end
     end
 
-    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, params : Array(Float32), sampler : Graphics::Sampler, mask : Texture? = nil, paint_params : Array(Float32) = NO_PAINT, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver)
+    # Encodes one 2D draw. *uniforms* is the packed
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`).
+    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver)
       M.autoreleasepool do
         check
         encoder = @encoder || raise Graphics::Error.new("No active render pass")
-        raise ArgumentError.new("Expected 28 draw and 140 paint parameters") unless params.size == 28 && paint_params.size == 140
+        raise ArgumentError.new("Expected a #{Draw2DShaders::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Draw2DShaders::Draw2D::SIZE
         check_resource(positions)
         check_resource(uvs)
         check_resource(indices)
         check_resource(texture)
-        raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
-        encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, 0_u64)
-        encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, 1_u64)
-        data = Bytes.new(params.to_unsafe.as(UInt8*), params.size * sizeof(Float32))
-        encoder.set_render_pipeline_state(pipeline_2d(@active_format, blend))
-        encoder.set_vertex_texture_at_index((vertex_tint || texture).handle, 0_u64)
-        has_tint = vertex_tint ? 1_u32 : 0_u32
-        encoder.vertex_bytes(Bytes.new(pointerof(has_tint).as(UInt8*), 4), 3_u64)
-        encoder.vertex_bytes(data, 2_u64)
-        encoder.fragment_bytes(data, 0_u64)
-        encoder.fragment_bytes(Bytes.new(paint_params.to_unsafe.as(UInt8*), paint_params.size * sizeof(Float32)), 1_u64)
-
         check_resource(mask) if mask
-        encoder.set_fragment_texture_at_index((mask || texture).handle, 1_u64)
-        encoder.set_fragment_texture_at_index(texture.handle, 0_u64)
-        encoder.set_fragment_sampler_state_at_index(sampler_2d(sampler), 0_u64)
+        check_resource(vertex_tint) if vertex_tint
+        raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
+        encoder.set_render_pipeline_state(pipeline_2d(@active_format, blend))
+        encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, VERTEX_BUFFER_BASE_2D)
+        encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, VERTEX_BUFFER_BASE_2D + 1)
+        block = DRAW_BINDING_2D
+        encoder.vertex_bytes(uniforms, block)
+        encoder.fragment_bytes(uniforms, block)
+        tint = TINT_BINDING_2D
+        encoder.set_vertex_texture_at_index((vertex_tint || texture).handle, tint)
+        encoder.set_vertex_sampler_state_at_index(@nearest, tint)
+        filter = sampler_2d(sampler)
+        encoder.set_fragment_texture_at_index(texture.handle, IMAGE_BINDING_2D)
+        encoder.set_fragment_sampler_state_at_index(filter, IMAGE_BINDING_2D)
+        encoder.set_fragment_texture_at_index((mask || texture).handle, MASK_BINDING_2D)
+        encoder.set_fragment_sampler_state_at_index(filter, MASK_BINDING_2D)
         encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
       end
     end
@@ -294,8 +307,8 @@ module Garnet::Metal::Execution
         command = @queue.command_buffer.not_nil!
         encoder = command.render_command_encoder_with_descriptor(pass).not_nil!
         encoder.set_render_pipeline_state(pipeline)
-        encoder.set_fragment_texture_at_index(texture.handle, 0_u64)
-        encoder.set_fragment_sampler_state_at_index(@linear, 0_u64)
+        encoder.set_fragment_texture_at_index(texture.handle, IMAGE_BINDING_2D)
+        encoder.set_fragment_sampler_state_at_index(@linear, IMAGE_BINDING_2D)
         encoder.draw_primitives_vertex_start_vertex_count(M::PrimitiveType::Triangle, 0_u64, 3_u64)
         encoder.end_encoding
         command.present_drawable(drawable)
@@ -315,7 +328,10 @@ module Garnet::Metal::Execution
         @pipelines.each_value(&.close)
         close_3d
         @presentation_pipelines.each_value(&.close)
-        @library.close
+        @draw2d_vertex.close
+        @draw2d_fragment.close
+        @present_vertex.try(&.close)
+        @present_fragment.try(&.close)
         @nearest.close
         @linear.close
         @samplers_2d.each_value(&.close)
@@ -334,8 +350,9 @@ module Garnet::Metal::Execution
 
     private def setup_2d_pipelines(format : Graphics::ColorFormat) : Nil
       descriptor = M::RenderPipelineDescriptor.new
-      descriptor.vertex_function = @library.new_function("vertex_main")
-      descriptor.fragment_function = @library.new_function("fragment_main")
+      descriptor.vertex_function = @draw2d_vertex
+      descriptor.fragment_function = @draw2d_fragment
+      descriptor.vertex_descriptor = vertex_descriptor_2d
       attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
       attachment.pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
       attachment.blending_enabled = true
@@ -352,11 +369,33 @@ module Garnet::Metal::Execution
       end
     end
 
+    private def function_2d(entry : Draw2DShaders::Entry) : M::Function
+      M.autoreleasepool do
+        @device.new_library(metal_source(entry)).new_function(entry.metal_function)
+      end
+    end
+
+    # Positions and UVs: one float2 stream each, after the bound buffers.
+    private def vertex_descriptor_2d : M::VertexDescriptor
+      descriptor = M::VertexDescriptor.new
+      2.times do |location|
+        attribute = descriptor.attributes.object_at_indexed_subscript(location.to_u64)
+        attribute.format = M::VertexFormat::Float2
+        attribute.offset = 0_u64
+        attribute.buffer_index = VERTEX_BUFFER_BASE_2D + location
+        layout = descriptor.layouts.object_at_indexed_subscript(VERTEX_BUFFER_BASE_2D + location)
+        layout.stride = 8_u64
+        layout.step_function = M::VertexStepFunction::PerVertex
+        layout.step_rate = 1_u64
+      end
+      descriptor
+    end
+
     private def presentation_pipeline(format : M::PixelFormat) : M::RenderPipelineState
       @presentation_pipelines[format] ||= begin
         descriptor = M::RenderPipelineDescriptor.new
-        descriptor.vertex_function = @library.new_function("present_vertex")
-        descriptor.fragment_function = @library.new_function("present_fragment")
+        descriptor.vertex_function = @present_vertex ||= function_2d(Draw2DShaders::PRESENT_VERTEX)
+        descriptor.fragment_function = @present_fragment ||= function_2d(Draw2DShaders::PRESENT_FRAGMENT)
         descriptor.color_attachments.object_at_indexed_subscript(0_u64).pixel_format = format
         @device.new_render_pipeline(descriptor)
       end
