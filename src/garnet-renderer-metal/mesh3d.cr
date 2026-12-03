@@ -5,7 +5,7 @@ module Garnet::Metal
     @batch_pool = Graphics::DrawBatch3D::Pool.new
     @prepared_3d = [] of Tuple(
       Graphics::DrawBatch3D,
-      StaticArray(Execution::Buffer?, 6),
+      StaticArray(Execution::Buffer?, 9),
       Execution::Buffer,
       NativeTexture,
       Array(Tuple(Execution::Texture, Graphics::Sampler3D)),
@@ -131,10 +131,13 @@ module Garnet::Metal
                 mesh.normals.try { |normals| upload(normals, @floats) },
                 draw.skin.try { |pose| upload(pose.binding.joints, @floats) },
                 draw.skin.try { |pose| upload(pose.binding.weights, @floats) },
-                mesh.colors.try { |colors| upload(colors, @floats) }]
+                mesh.colors.try { |colors| upload(colors, @floats) },
+                mesh.uv_set(1).try { |uvs| upload(uvs, @floats) },
+                mesh.uv_set(2).try { |uvs| upload(uvs, @floats) },
+                mesh.uv_set(3).try { |uvs| upload(uvs, @floats) }]
               texture = prepare(material.texture || Graphics::Drawing.white)
               map_flags = StaticArray(Float32, 4).new { |index| material.physical_maps[index] ? 1_f32 : 0_f32 }
-              block = uniforms.draw(batch, uvs: !mesh.uvs.nil?, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
+              block = uniforms.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
                 premultiplied: texture.info.alpha_mode.premultiplied?, base_bottom_up: false, map_flags: map_flags,
                 outline: StaticArray[output.depth? ? 0_f32 : material.outline_pixels * outline_scale, 2_f32 / target.width,
                   2_f32 / target.height, material.outline_distance],

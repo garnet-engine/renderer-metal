@@ -49,9 +49,11 @@ module Garnet::Metal::Execution
     VERTEX_BUFFER_BASE_3D = 16_u64
     # Bytes per vertex of each stream, by attribute location: position, UV,
     # normal, joint indices, joint weights, color.
-    VERTEX_STRIDES_3D = {12_u64, 8_u64, 12_u64, 16_u64, 16_u64, 16_u64}
+    # Position, UV set 0, normal, joints, weights, colour and UV sets 1-3.
+    VERTEX_STRIDES_3D = {12_u64, 8_u64, 12_u64, 16_u64, 16_u64, 16_u64, 8_u64, 8_u64, 8_u64}
     VERTEX_FORMATS_3D = {M::VertexFormat::Float3, M::VertexFormat::Float2, M::VertexFormat::Float3,
-                         M::VertexFormat::Float4, M::VertexFormat::Float4, M::VertexFormat::Float4}
+                         M::VertexFormat::Float4, M::VertexFormat::Float4, M::VertexFormat::Float4,
+                         M::VertexFormat::Float2, M::VertexFormat::Float2, M::VertexFormat::Float2}
     # Constant-buffer offsets must be 256-byte aligned.
     UNIFORM_ALIGNMENT_3D = 256
 
@@ -206,7 +208,7 @@ module Garnet::Metal::Execution
     # Draws *batch* with its packed Draw3D block at *uniforms* (a buffer and
     # offset from `#stage_uniforms_3d`) and its material parameters at *parameters*.
     def draw_3d(encoder : M::RenderCommandEncoder, batch : Graphics::DrawBatch3D, shader : Shader3D,
-                streams : StaticArray(Buffer?, 6), indices : Buffer, texture : Texture,
+                streams : StaticArray(Buffer?, 9), indices : Buffer, texture : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), uniforms : Tuple(M::Buffer, UInt64),
                 parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false, overdraw : Bool = false) : Nil
       draw = batch.draw
