@@ -45,6 +45,13 @@ programs (`Graphics::Shaders::Mesh3D` and each material's `Fragment3D`): one
 per-draw `Draw3D` uniform buffer from a reused ring, a vertex descriptor for
 the mesh streams, and textures and samplers at the reflected bindings.
 
+The vertex descriptor has one buffer per stream, at attributes 0-8:
+position, UV set 0, normal, joint indices and weights, colour, then
+`Mesh3D#extra_uvs` (UV sets 1-3) at 6-8. A mesh uploads only the streams it
+has; a shared zero buffer stands in for the rest. Materials pick a set per
+texture with `Material3D#uv_set` and `MaterialMap3D#uv_set`.
+`spec/uv_sets_spec.cr` renders every set and an occlusion map on set 1.
+
 A target with `RenderTarget#msaa` above 1 renders into multisampled color
 and `Depth32Float` textures, with pipelines built for that sample count. The
 last pass resolves color into the returned texture (`MultisampleResolve`). When
