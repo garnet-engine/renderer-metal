@@ -14,7 +14,7 @@ module Garnet::Metal
     )
     @uniforms_3d = Graphics::Mesh3DUniforms.new
     @uniform_bytes_3d = IO::Memory.new
-    @empty_bound_shadow = Array(Float32).new(Graphics::Environment3D::MAX_LIGHTS * 24, 0_f32)
+    @empty_bound_shadow = Array(Float32).new(Graphics::Environment3D::UNIFORM_MAX_LIGHTS * 24, 0_f32)
     @empty_cascade_shadow = Array(Float32).new(60, 0_f32)
 
     private def supports_transient_3d? : Bool
@@ -87,7 +87,7 @@ module Garnet::Metal
           # Passes are encoded one after another, never nested, so they can
           # share the batches (done with once a pass is encoded).
           batches = Graphics::DrawBatch3D.collect(resolve_draws_3d(draws), @batch_pool)
-          needs_scene_depth = output.color? && batches.any? { |b| b.draw.material.reads_scene_depth? }
+          needs_scene_depth = output.color? && batches.any?(&.draw.material.reads_scene_depth?)
           inv_vp = if needs_scene_depth
                      view_projection.inverse? || raise ArgumentError.new("Scene depth sampling needs an invertible camera")
                    else
@@ -98,7 +98,7 @@ module Garnet::Metal
           specular = prepare(environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
           shadow_texture = prepare(shadow_atlas.try(&.[0]) || shadow.try(&.[1]) || Graphics::Drawing.white)
           bound = shadow_atlas.try(&.[1]) || @empty_bound_shadow
-          raise ArgumentError.new("Invalid bound shadow uniform extent") unless bound.size == Graphics::Environment3D::MAX_LIGHTS * 24
+          raise ArgumentError.new("Invalid bound shadow uniform extent") unless bound.size == Graphics::Environment3D::UNIFORM_MAX_LIGHTS * 24
           cascades = cascade_shadow || @empty_cascade_shadow
           raise ArgumentError.new("Invalid cascade shadow uniform extent") unless cascades.size == 60
           shadow_params = StaticArray[shadow.try(&.[0].bias) || 0_f32, shadow.try(&.[0].strength) || 0_f32,
