@@ -40,7 +40,19 @@ module Garnet::Metal
         outline_scale: frame.outline_scale, edges: frame.edges.try { |edges| {edges, frame.inverse_view_projection} },
         ssao: frame.ssao.try { |ssao| {ssao, frame.inverse_view_projection} },
         clip_plane: frame.clip_plane_uniform, flip_cull: frame.flip_cull?,
-        cascade_shadow: cascades, destination: destination, msaa: frame.msaa)
+        cascade_shadow: cascades, destination: destination, msaa: frame.msaa, debug_view: frame.debug_view,
+        pass_name: @timed_pass || pass_name_3d(frame))
+    end
+
+    # The GPU timing name of *frame*'s own passes.
+    private def pass_name_3d(frame : Graphics::Frame3D) : String
+      if frame.output.mask?
+        "outline"
+      elsif frame.clip_plane
+        "reflection"
+      else
+        "scene"
+      end
     end
 
     def render_3d(draws : Enumerable(Graphics::Draw3D), target : Graphics::RenderTarget,
@@ -54,8 +66,11 @@ module Garnet::Metal
                   clip_plane : StaticArray(Float32, 4) = StaticArray[0_f32, 0_f32, 0_f32, 0_f32],
                   flip_cull : Bool = false,
                   cascade_shadow : Array(Float32)? = nil,
-                  destination : Graphics::Texture? = nil, msaa : Int32 = 1) : Graphics::Texture
+                  destination : Graphics::Texture? = nil, msaa : Int32 = 1,
+                  debug_view : Graphics::DebugView3D = Graphics::DebugView3D::Lit,
+                  pass_name : String? = "scene") : Graphics::Texture
       check
+      debug_view = Graphics::DebugView3D::Lit unless output.color?
       unless Graphics::RenderTarget::MSAA_COUNTS.includes?(msaa)
         raise ArgumentError.new("MSAA sample count must be 1, 2, 4 or 8")
       end
@@ -92,7 +107,7 @@ module Garnet::Metal
             probe: environment.diffuse_probe_uniforms, spots: environment.spot_uniforms, bound_shadows: bound,
             cascade_shadows: cascades, scene_env: environment.scene_uniforms,
             shadow_view: shadow.try(&.[0].shader_transform) || Garnet::Math::Mat4.identity, shadow: shadow_params,
-            clip_plane: clip_plane, inverse_view_projection: inv_vp, shadow_bottom_up: false)
+            clip_plane: clip_plane, inverse_view_projection: inv_vp, shadow_bottom_up: false, debug_view: debug_view)
           staged = @uniform_bytes_3d
           staged.clear
           # Materials without physical maps (most) share one list of blanks.
@@ -138,31 +153,33 @@ module Garnet::Metal
           split = phases[0].size
           dest_handle = destination.try { |value| prepare(value).handle }
           handle = @device.render_3d(target.width, target.height, clear, target.format, edges: !edges.nil?, ssao: !ssao.nil?,
-            scene_depth: needs_scene_depth, destination: dest_handle, samples: samples) do |encoder, phase|
+            scene_depth: needs_scene_depth, destination: dest_handle, samples: samples, name: pass_name,
+            wireframe: debug_view.wireframe?) do |encoder, phase|
             if phase == 3
               style, inverse = ssao.not_nil!
               @device.draw_ssao_raw_3d(encoder, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes)
               next
             end
             if phase == 1
-              if ao = ssao
-                style, inverse = ao
-                @device.draw_ssao_blur_3d(encoder, target.format, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes, samples)
-              end
-              if edge = edges
-                style, inverse = edge
-                block = style.uniforms(inverse, eye, outline_scale, target.width, target.height, -1_f32)
-                @device.draw_edges_3d(encoder, target.format, block.bytes, samples)
-              end
+              style, inverse = ssao.not_nil!
+              @device.draw_ssao_blur_3d(encoder, target.format, style.uniforms(inverse, eye, target.width, target.height, -1_f32).bytes, samples)
+              next
+            end
+            if phase == 4
+              style, inverse = edges.not_nil!
+              block = style.uniforms(inverse, eye, outline_scale, target.width, target.height, -1_f32)
+              @device.draw_edges_3d(encoder, target.format, block.bytes, samples)
               next
             end
             @device.bind_frame_textures_3d(encoder, shadow_texture.handle, specular.handle)
             prepared.each_with_index do |(batch, streams, indices, texture, maps, offset, parameter_offset), i|
               next if (phase == 0) != (i < split)
-              program = output.color? ? batch.draw.material.program : nil
+              # Debug views shade every batch with the built-in program.
+              program = output.color? && debug_view.lit? ? batch.draw.material.program : nil
               buffer = uniform_buffer.not_nil!
               @device.draw_3d(encoder, batch, @device.shader_3d(program, target.format, samples), streams, indices, texture.handle, maps,
-                {buffer, offset.to_u64}, parameter_offset.try { |start| {buffer, start.to_u64} }, flip_cull: flip_cull)
+                {buffer, offset.to_u64}, parameter_offset.try { |start| {buffer, start.to_u64} }, flip_cull: flip_cull,
+                overdraw: debug_view.overdraw?)
             end
           end
           prepared.clear

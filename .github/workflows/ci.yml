@@ -40,4 +40,4 @@ jobs:
       - name: Run specs
         env:
           PKG_CONFIG_PATH: /opt/homebrew/opt/openssl@3/lib/pkgconfig:/opt/homebrew/lib/pkgconfig
-        run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):src" crystal spec spec/renderer_spec.cr spec/materials3d_spec.cr
+        run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):src" crystal spec spec/renderer_spec.cr spec/materials3d_spec.cr spec/debug_views_spec.cr

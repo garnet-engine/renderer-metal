@@ -56,6 +56,33 @@ depth and resolves sample 0 into the single-sampled depth texture they sample
 [Waystone Lab](../example-waystone-lab/scene.cr) is an iOS
 verification fixture for 3D scenery and a depth-tested 2D character.
 
+## Debug views and GPU timings
+
+`Frame3D#debug_view` (see the [shared contract](../graphics/README.md#debug-views-and-gpu-timings))
+changes only the main scene pass; shadow, depth and mask passes render as
+usual. Every batch then draws with the built-in mesh program, ignoring
+custom `Fragment3D` programs. `Wireframe` sets the encoder's triangle fill
+mode to `MTLTriangleFillModeLines`. `Overdraw` draws with the additive
+pipeline (ONE, ONE) and a depth state that always passes and never writes,
+so each layer adds to the pixel.
+
+`renderer.gpu_timings` returns the renderer's `Graphics::GPUTimings`. While
+`enabled?` is false nothing is measured. Once it is on, every render pass is
+named after what it draws: `shadow`, `reflection`, `scene`, `ssao`, `edges`,
+`outline` and `2d`.
+
+- On GPUs that sample timestamps at stage boundaries (Apple silicon), a
+  `MTLCounterSampleBuffer` records the start of each pass's vertex stage and
+  the end of its fragment stage.
+- Elsewhere each pass gets its own command buffer, timed from its
+  `GPUStartTime` to its `GPUEndTime`.
+
+The SSAO and edge-line overlays then get their own encoders. A frame ends
+when the outermost render call or `with_frame_targets` block returns. Its
+timings resolve asynchronously from finished command buffers, and `latest`
+is replaced once all of the frame's passes are back, usually one or two
+frames later.
+
 ## Compressed and HDR textures
 
 Precomputed textures (KTX2 files from the texture importer, `.hdr`/`.exr`
@@ -91,7 +118,7 @@ scripts/check-metal build
 GARNET_EXAMPLE_FRAMES=120 "${TMPDIR:-/tmp}/garnet-renderer-metal-example"
 ```
 
-The GPU specs cover cache reuse, reader closure on success/failure, padded image rows, deformation stream sharing, output version retention, eviction, incompatible devices, unsupported extents and recovery. Parity renders the same atlas/filter/tint/transform fixture on Metal and OpenGL, then samples each native output in a second pass and compares all channels within two byte levels. Parity requires GLFW/OpenGL; standalone Metal does not.
+The GPU specs cover debug views (normals, albedo over a custom program, overdraw and wireframe), per-pass GPU timings, cache reuse, reader closure on success/failure, padded image rows, deformation stream sharing, output version retention, eviction, incompatible devices, unsupported extents and recovery. Parity renders the same atlas/filter/tint/transform fixture on Metal and OpenGL, then samples each native output in a second pass and compares all channels within two byte levels. Parity requires GLFW/OpenGL; standalone Metal does not.
 
 The implementation follows Apple's [private-resource upload model](https://developer.apple.com/documentation/metal/copying-data-to-a-private-resource) and [custom Metal view presentation](https://developer.apple.com/documentation/metal/creating-a-custom-metal-view). Future targets can provide their own surface adapters without changing generic draw data.
 
