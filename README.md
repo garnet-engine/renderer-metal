@@ -26,7 +26,7 @@ Preparation opens and closes source IO only on a cache miss, validates decoded m
 
 Texture descriptor and mesh-stream caches use weak source references guarded against identity reuse. `collect` sweeps expired entries; `evict` drops preparations. Retained native wrappers/output textures survive eviction. `close` ends the renderer session and invalidates retained outputs. Call it explicitly on the owner thread. The Metal shard owns native lifetimes through its typed objects and finalizers; native allocations held by surviving wrappers remain alive until those references are released. Run `collect` at maintenance points even when not repainting. `present` also sweeps automatically every `auto_collect_interval` (two seconds by default; `nil` disables it), so removing content from a scene is enough to release its GPU copies once the GC has reclaimed the source. GC timing is not a hard VRAM budget.
 
-All upload, render, readback and presentation submissions currently wait for completion before returning. The offscreen renderer is owner-thread confined. The optional AppKit host requires the main thread.
+Render and presentation command buffers commit asynchronously and throttle to two presents in flight; explicit `readback` calls wait for completion before returning pixels. The offscreen renderer is owner-thread confined. The optional AppKit host requires the main thread.
 
 ## Depth-tested 3D
 
