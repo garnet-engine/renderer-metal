@@ -156,7 +156,7 @@ module Garnet::Metal::Execution
             end
             command, encoder = timed_encoder(command, pass, phase_name_3d(phase, name))
             begin
-              encoder.send("setTriangleFillMode:", Void, M::TriangleFillMode::Lines.value) if wireframe && (phase == 0 || phase == 2)
+              encoder.send("setTriangleFillMode:", Nil, M::TriangleFillMode::Lines.value) if wireframe && (phase == 0 || phase == 2)
               yield encoder, phase
               yield encoder, 4 if phase == 1 && merge_overlays
             ensure
