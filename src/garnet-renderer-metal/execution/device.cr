@@ -551,11 +551,10 @@ module Garnet::Metal::Execution
       settle
     end
 
-    # Total GPU time, in seconds, of every command buffer seen to finish
-    # (on all devices): a profiler's difference between two reads is the
-    # GPU's work in between, which frame timing alone can't separate from
-    # waiting.
-    class_getter gpu_seconds = 0.0
+    # Total GPU time, in seconds, of every command buffer this device has
+    # seen finish: a profiler's difference between two reads is the GPU's
+    # work in between, which frame timing alone can't separate from waiting.
+    getter gpu_seconds = 0.0
 
     # Drops finished command buffers and reports any that failed.
     private def settle : Nil
@@ -564,7 +563,7 @@ module Garnet::Metal::Execution
         break unless status.completed? || status.error?
         @pending.shift
         raise Graphics::BackendError.new("Metal submission failed") if status.error?
-        @@gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
+        @gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
       end
       resolve_timings unless @timed.empty?
     end

@@ -342,6 +342,14 @@ module Garnet::Metal
       end
     end
 
+    # Total GPU time, in seconds, of every command buffer this renderer's
+    # device has seen finish. Each renderer owns its device, so two renderers
+    # count separately; a profiler's difference between two reads is the
+    # GPU's work in between.
+    def gpu_seconds : Float64
+      @device.gpu_seconds
+    end
+
     # The highest sampler anisotropy Metal supports; `Sampler3D#anisotropy`
     # and `Sampler#anisotropy` are clamped to it.
     def max_anisotropy : Int32
