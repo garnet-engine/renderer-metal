@@ -273,10 +273,13 @@ module Garnet::Metal::Execution
       end
     end
 
-    def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8) : Texture
+    # Starts a 2D render pass, timed as *name* while `#timing?`.
+    def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8,
+                     name : String? = "2d") : Texture
       M.autoreleasepool do
         check
         raise Graphics::Error.new("Render already active") if @active_output
+        drop_open_timing
         if destination
           check_resource(destination)
           raise ArgumentError.new("Render destination extent mismatch") unless destination.width == width && destination.height == height
@@ -288,8 +291,7 @@ module Garnet::Metal::Execution
         attachment.load_action = M::LoadAction::Clear
         attachment.store_action = M::StoreAction::Store
         attachment.clear_color = M::ClearColor.new
-        command = @queue.command_buffer.not_nil!
-        encoder = command.render_command_encoder_with_descriptor(pass).not_nil!
+        command, encoder = timed_encoder(@queue.command_buffer.not_nil!, pass, name)
         encoder.set_render_pipeline_state(pipeline_2d(format, Graphics::DirectBlend::SourceOver))
         encoder.set_cull_mode(M::CullMode::None)
         encoder.set_viewport(M::Viewport.new(width: width.to_f64, height: height.to_f64, zfar: 1_f64))
@@ -351,6 +353,7 @@ module Garnet::Metal::Execution
         @encoder = nil
         @command = nil
         @active_output = nil
+        drop_open_timing
       end
     end
 
@@ -414,6 +417,7 @@ module Garnet::Metal::Execution
         @pending.last?.try(&.wait_until_completed)
         @pending.clear
         @presents.clear
+        close_timing
         @pipelines.each_value(&.close)
         close_3d
         @presentation_pipelines.each_value(&.close)
@@ -541,6 +545,7 @@ module Garnet::Metal::Execution
     # CPU read of GPU output (`wait: true`) has to block.
     private def complete(command, wait = false)
       command.commit
+      track_timing(command)
       @pending << command
       command.wait_until_completed if wait
       settle
@@ -561,6 +566,7 @@ module Garnet::Metal::Execution
         raise Graphics::BackendError.new("Metal submission failed") if status.error?
         @@gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
       end
+      resolve_timings unless @timed.empty?
     end
 
     # Keeps at most `frames` presentations queued ahead of the GPU.

@@ -109,6 +109,50 @@ module Garnet::Metal
 
     def initialize
       @device = ::Metal.autoreleasepool { Execution::Device.new }
+      @device.timings = @gpu_timings
+    end
+
+    @gpu_timings = Graphics::GPUTimings.new
+    # The GPU timing name for passes encoded in a `#timed_pass` block, which
+    # overrides the name each pass would otherwise get.
+    @timed_pass : String?
+
+    # This renderer's per-pass GPU timings. Measuring starts once
+    # `Graphics::GPUTimings#enabled=` turns it on; Metal counter samples
+    # time each render pass where the GPU supports them, otherwise each
+    # pass gets its own command buffer and is timed from start to end. A
+    # frame ends with the outermost render call or `#with_frame_targets`
+    # block and is published once all of its passes have finished.
+    def gpu_timings : Graphics::GPUTimings?
+      @gpu_timings
+    end
+
+    private def timed_pass(name : String, &)
+      previous = @timed_pass
+      @timed_pass = previous || name
+      begin
+        yield
+      ensure
+        @timed_pass = previous
+      end
+    end
+
+    private def render_scope(&)
+      outermost = !render_storage_active?
+      begin
+        super { yield }
+      ensure
+        @device.end_timing_frame if outermost && !@closed
+      end
+    end
+
+    private def shadow_inputs_3d(frame : Graphics::Frame3D) : Tuple(Graphics::Texture, Array(Float32), Array(Float32))
+      timed_pass("shadow") { super }
+    end
+
+    private def outline_3d(image : Graphics::Texture, mask : Graphics::Texture, target : Graphics::RenderTarget,
+                           style : Graphics::Outline3D, *, scratch : Bool = false) : Graphics::Texture
+      timed_pass("outline") { super }
     end
 
     def cached_texture_count : Int32
@@ -203,7 +247,8 @@ module Garnet::Metal
       end
       handle = nil.as(Execution::Texture?)
       begin
-        handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle }, format: target.format)
+        handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle },
+          format: target.format, name: @timed_pass || "2d")
         prepared.each do |entry|
           draw, positions, uvs, indices, native, mask_native, vertex_tint = entry
           material = draw.material

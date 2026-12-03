@@ -27,6 +27,7 @@ module Garnet::Metal::Execution
     @default_shaders_3d = {} of Tuple(Graphics::ColorFormat, Int32) => Shader3D
     @depth_state_3d : M::DepthStencilState?
     @read_depth_state_3d : M::DepthStencilState?
+    @overdraw_depth_state_3d : M::DepthStencilState?
     @depth_textures_3d = {} of Tuple(Int32, Int32) => Texture
     @scene_depth_textures_3d = {} of Tuple(Int32, Int32) => Texture
     @dummy_depth_texture_3d : Texture?
@@ -76,8 +77,13 @@ module Garnet::Metal::Execution
     end
 
     # Encodes one 3D pass, or with *edges* / *ssao* multiple phases: opaque
-    # draws (0), optional raw SSAO into scratch (3), screen-space depth overlays
-    # (1), then remaining outline/blended draws (2).
+    # draws (0), optional raw SSAO into scratch (3), the SSAO blur (1) and
+    # edge lines (4) over the color attachment, then remaining outline/blended
+    # draws (2). Phases 1 and 4 share one encoder unless passes are timed.
+    #
+    # While `#timing?`, phases 0 and 2 are timed as *name*, 3 and 1 as
+    # `ssao` and 4 as `edges`. *wireframe* rasterizes the mesh phases'
+    # triangles as lines.
     #
     # With *samples* above 1, the phases draw into multisampled color and
     # depth attachments: the last phase resolves color into the output, and
@@ -85,10 +91,11 @@ module Garnet::Metal::Execution
     # SSAO, edge lines and scene-depth reads sample.
     def render_3d(width : Int32, height : Int32, clear : Garnet::Color, format : Graphics::ColorFormat,
                   edges = false, ssao = false, scene_depth = false, destination : Texture? = nil, samples : Int32 = 1,
-                  & : M::RenderCommandEncoder, Int32 ->) : Texture
+                  name : String? = "scene", wireframe = false, & : M::RenderCommandEncoder, Int32 ->) : Texture
       M.autoreleasepool do
         check
         raise Graphics::Error.new("3D rendering during an active render pass") if @active_output
+        drop_open_timing
         if destination
           check_resource(destination)
           raise ArgumentError.new("3D render destination extent mismatch") unless destination.width == width && destination.height == height
@@ -105,16 +112,10 @@ module Garnet::Metal::Execution
           @active_depth_3d = depth_texture
           @active_scene_depth_3d = scene_depth_texture
           @active_ssao_3d = ao_texture
-          phases = if ssao
-                     [0, 3, 1, 2]
-                   elsif edges
-                     [0, 1, 2]
-                   elsif scene_depth
-                     [0, 2]
-                   else
-                     [0]
-                   end
+          phases = phases_3d(edges, ssao, scene_depth)
+          merge_overlays = ssao && edges && !timing?
           phases.each do |phase|
+            next if phase == 4 && merge_overlays
             if phase == 2 && scene_depth
               blit_enc = command.blit_encoder
               blit_enc.copy_from_texture_to_texture(depth_texture.handle, scene_depth_texture.handle)
@@ -153,9 +154,11 @@ module Garnet::Metal::Execution
                 end
               end
             end
-            encoder = command.render_command_encoder_with_descriptor(pass).not_nil!
+            command, encoder = timed_encoder(command, pass, phase_name_3d(phase, name))
             begin
+              encoder.send("setTriangleFillMode:", Nil, M::TriangleFillMode::Lines.value) if wireframe && (phase == 0 || phase == 2)
               yield encoder, phase
+              yield encoder, 4 if phase == 1 && merge_overlays
             ensure
               encoder.end_encoding
             end
@@ -178,22 +181,44 @@ module Garnet::Metal::Execution
       end
     end
 
+    # The phases `#render_3d` encodes, in order.
+    private def phases_3d(edges : Bool, ssao : Bool, scene_depth : Bool) : Array(Int32)
+      if ssao
+        edges ? [0, 3, 1, 4, 2] : [0, 3, 1, 2]
+      elsif edges
+        [0, 4, 2]
+      elsif scene_depth
+        [0, 2]
+      else
+        [0]
+      end
+    end
+
+    # The timed pass name of `#render_3d` *phase*, given the mesh phases' *name*.
+    private def phase_name_3d(phase : Int32, name : String?) : String?
+      case phase
+      when 1, 3 then "ssao"
+      when 4    then "edges"
+      else           name
+      end
+    end
+
     # Draws *batch* with its packed Draw3D block at *uniforms* (a buffer and
     # offset from `#stage_uniforms_3d`) and its material parameters at *parameters*.
     def draw_3d(encoder : M::RenderCommandEncoder, batch : Graphics::DrawBatch3D, shader : Shader3D,
                 streams : StaticArray(Buffer?, 6), indices : Buffer, texture : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), uniforms : Tuple(M::Buffer, UInt64),
-                parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false) : Nil
+                parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false, overdraw : Bool = false) : Nil
       draw = batch.draw
       material = draw.material
       check_resource(shader)
-      pipeline = case material.alpha
-                 when .additive? then shader.additive
-                 when .blend?    then shader.blended
-                 else                 shader.handle
+      pipeline = case
+                 when overdraw, material.alpha.additive? then shader.additive
+                 when material.alpha.blend?              then shader.blended
+                 else                                         shader.handle
                  end
       encoder.set_render_pipeline_state(pipeline)
-      encoder.set_depth_stencil_state(depth_state_3d(write: material.depth_write?))
+      encoder.set_depth_stencil_state(overdraw ? overdraw_depth_state_3d : depth_state_3d(write: material.depth_write?))
       encoder.set_front_facing_winding(flip_cull ? M::Winding::Clockwise : M::Winding::CounterClockwise)
       encoder.set_cull_mode(material.double_sided? ? M::CullMode::None : M::CullMode::Back)
       zeros = zero_vertices_3d(draw.mesh.vertex_count)
@@ -514,9 +539,15 @@ module Garnet::Metal::Execution
       end
     end
 
-    private def make_depth_state_3d(write : Bool) : M::DepthStencilState
+    # No depth test and no depth writes, so the Overdraw debug view counts
+    # every fragment.
+    private def overdraw_depth_state_3d : M::DepthStencilState
+      @overdraw_depth_state_3d ||= make_depth_state_3d(false, M::CompareFunction::Always)
+    end
+
+    private def make_depth_state_3d(write : Bool, compare = M::CompareFunction::Less) : M::DepthStencilState
       descriptor = M::DepthStencilDescriptor.new
-      descriptor.depth_compare_function = M::CompareFunction::Less
+      descriptor.depth_compare_function = compare
       descriptor.depth_write_enabled = write
       @device.new_depth_stencil_state_with_descriptor(descriptor).not_nil!
     end
@@ -564,6 +595,7 @@ module Garnet::Metal::Execution
       @default_shaders_3d.clear
       @depth_state_3d.try(&.close)
       @read_depth_state_3d.try(&.close)
+      @overdraw_depth_state_3d.try(&.close)
       @depth_textures_3d.each_value(&.close)
       @depth_textures_3d.clear
       @scene_depth_textures_3d.each_value(&.close)
