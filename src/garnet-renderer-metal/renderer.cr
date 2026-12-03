@@ -380,8 +380,10 @@ module Garnet::Metal
                  created
                end
       cache_texture(resource)
-      native.stream_revision = source.stream.upload_since(native.stream_revision) do |pixels|
-        @device.update_texture(native.handle, pixels, 0, 0, info.width, info.height)
+      # Only the rectangles published since this copy (or the whole frame).
+      native.stream_revision = source.stream.upload_since(native.stream_revision) do |pixels, rect|
+        packed = Graphics::PixelUpload.region(info, pixels, rect).packed
+        @device.update_texture(native.handle, packed, rect.x, rect.y, rect.width, rect.height)
       end
       native
     end
