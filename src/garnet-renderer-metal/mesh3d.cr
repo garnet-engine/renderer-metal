@@ -181,6 +181,7 @@ module Garnet::Metal
               program = output.color? && debug_view.lit? ? batch.draw.material.program : nil
               buffer = uniform_buffer.not_nil!
               @device.draw_3d(encoder, batch, @device.shader_3d(program, target.format, samples), streams, indices, texture.handle, maps,
+                prepare(Graphics::Drawing.white).handle,
                 {buffer, offset.to_u64}, parameter_offset.try { |start| {buffer, start.to_u64} }, flip_cull: flip_cull,
                 overdraw: debug_view.overdraw?)
             end
