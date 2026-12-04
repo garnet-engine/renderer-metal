@@ -54,6 +54,8 @@ module Garnet::Metal::Execution
     MASK_BINDING_2D  = Draw2DShaders::BINDINGS["maskImage"].to_u64
     DRAW_BINDING_2D  = Draw2DShaders::BINDINGS["draw"].to_u64
     TINT_BINDING_2D  = Draw2DShaders::BINDINGS["vertexTint"].to_u64
+    # Every 2D fragment stage's own parameter block shares this index.
+    PARAMS_BINDING_2D = Graphics::Draw2DUniforms::PARAMS_BINDING.to_u64
     # Vertex streams follow the shader's buffer bindings.
     VERTEX_BUFFER_BASE_2D = 16_u64
 
@@ -301,10 +303,12 @@ module Garnet::Metal::Execution
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
-    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`)
-    # and *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`).
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`),
+    # *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`) and
+    # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
+    # empty for a stage without one).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver,
-             fragment = Graphics::Draw2DFragment::Draw)
+             fragment = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty)
       M.autoreleasepool do
         check
         encoder = @encoder || raise Graphics::Error.new("No active render pass")
@@ -322,6 +326,7 @@ module Garnet::Metal::Execution
         block = DRAW_BINDING_2D
         encoder.vertex_bytes(uniforms, block)
         encoder.fragment_bytes(uniforms, block)
+        encoder.fragment_bytes(params, PARAMS_BINDING_2D) unless params.empty?
         tint = TINT_BINDING_2D
         encoder.set_vertex_texture_at_index((vertex_tint || texture).handle, tint)
         encoder.set_vertex_sampler_state_at_index(@nearest, tint)
@@ -447,7 +452,7 @@ module Garnet::Metal::Execution
     private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment : Graphics::Draw2DFragment) : Nil
       descriptor = M::RenderPipelineDescriptor.new
       descriptor.vertex_function = @draw2d_vertex
-      descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(fragment.entry)
+      descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(fragment.shader)
       descriptor.vertex_descriptor = vertex_descriptor_2d
       attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
       attachment.pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
