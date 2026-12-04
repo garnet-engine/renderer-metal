@@ -62,10 +62,11 @@ module Garnet::Metal::Execution
     @device : M::Device
     @queue : M::CommandQueue
     @draw2d_vertex : M::Function
-    @draw2d_fragment : M::Function
+    # One Metal function per 2D fragment stage, compiled on first use.
+    @fragments_2d = {} of Graphics::Draw2DFragment => M::Function
     @present_vertex : M::Function?
     @present_fragment : M::Function?
-    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::DirectBlend) => M::RenderPipelineState
+    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => M::RenderPipelineState
     @presentation_pipelines = {} of M::PixelFormat => M::RenderPipelineState
     @nearest : M::SamplerState
     @linear : M::SamplerState
@@ -79,8 +80,7 @@ module Garnet::Metal::Execution
       @device = M::Device.default
       @queue = @device.new_command_queue.not_nil!
       @draw2d_vertex = function_2d(Draw2DShaders::DRAW2D_VERTEX)
-      @draw2d_fragment = function_2d(Draw2DShaders::DRAW2D_FRAGMENT)
-      setup_2d_pipelines(Graphics::ColorFormat::RGBA8)
+      setup_2d_pipelines(Graphics::ColorFormat::RGBA8, Graphics::Draw2DFragment::Draw)
       sampler = M::SamplerDescriptor.new
       sampler.s_address_mode = M::SamplerAddressMode::ClampToEdge
       sampler.t_address_mode = M::SamplerAddressMode::ClampToEdge
@@ -292,7 +292,7 @@ module Garnet::Metal::Execution
         attachment.store_action = M::StoreAction::Store
         attachment.clear_color = M::ClearColor.new
         command, encoder = timed_encoder(@queue.command_buffer.not_nil!, pass, name)
-        encoder.set_render_pipeline_state(pipeline_2d(format, Graphics::DirectBlend::SourceOver))
+        encoder.set_render_pipeline_state(pipeline_2d(format, Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver))
         encoder.set_cull_mode(M::CullMode::None)
         encoder.set_viewport(M::Viewport.new(width: width.to_f64, height: height.to_f64, zfar: 1_f64))
         @command, @encoder, @active_output, @active_format = command, encoder, output, format
@@ -301,8 +301,10 @@ module Garnet::Metal::Execution
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
-    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`).
-    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver)
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`)
+    # and *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`).
+    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver,
+             fragment = Graphics::Draw2DFragment::Draw)
       M.autoreleasepool do
         check
         encoder = @encoder || raise Graphics::Error.new("No active render pass")
@@ -314,7 +316,7 @@ module Garnet::Metal::Execution
         check_resource(mask) if mask
         check_resource(vertex_tint) if vertex_tint
         raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
-        encoder.set_render_pipeline_state(pipeline_2d(@active_format, blend))
+        encoder.set_render_pipeline_state(pipeline_2d(@active_format, fragment, blend))
         encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, VERTEX_BUFFER_BASE_2D)
         encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, VERTEX_BUFFER_BASE_2D + 1)
         block = DRAW_BINDING_2D
@@ -422,7 +424,7 @@ module Garnet::Metal::Execution
         close_3d
         @presentation_pipelines.each_value(&.close)
         @draw2d_vertex.close
-        @draw2d_fragment.close
+        @fragments_2d.each_value(&.close)
         @present_vertex.try(&.close)
         @present_fragment.try(&.close)
         @nearest.close
@@ -434,17 +436,18 @@ module Garnet::Metal::Execution
       end
     end
 
-    private def pipeline_2d(format : Graphics::ColorFormat, mode : Graphics::DirectBlend) : M::RenderPipelineState
-      @pipelines[{format, mode}]? || begin
-        setup_2d_pipelines(format)
-        @pipelines[{format, mode}]
+    private def pipeline_2d(format : Graphics::ColorFormat, fragment : Graphics::Draw2DFragment, mode : Graphics::DirectBlend) : M::RenderPipelineState
+      @pipelines[{format, fragment, mode}]? || begin
+        setup_2d_pipelines(format, fragment)
+        @pipelines[{format, fragment, mode}]
       end
     end
 
-    private def setup_2d_pipelines(format : Graphics::ColorFormat) : Nil
+    # Builds *fragment*'s pipelines for *format*, one per blend mode.
+    private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment : Graphics::Draw2DFragment) : Nil
       descriptor = M::RenderPipelineDescriptor.new
       descriptor.vertex_function = @draw2d_vertex
-      descriptor.fragment_function = @draw2d_fragment
+      descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(fragment.entry)
       descriptor.vertex_descriptor = vertex_descriptor_2d
       attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
       attachment.pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
@@ -458,11 +461,11 @@ module Garnet::Metal::Execution
                                                   else                 M::BlendFactor::OneMinusSourceAlpha
                                                   end
         attachment.destination_alpha_blend_factor = mode.additive? ? M::BlendFactor::One : M::BlendFactor::OneMinusSourceAlpha
-        @pipelines[{format, mode}] = @device.new_render_pipeline(descriptor)
+        @pipelines[{format, fragment, mode}] = @device.new_render_pipeline(descriptor)
       end
     end
 
-    private def function_2d(entry : Draw2DShaders::Entry) : M::Function
+    private def function_2d(entry : Graphics::Draw2DEntry) : M::Function
       M.autoreleasepool do
         @device.new_library(metal_source(entry)).new_function(entry.metal_function)
       end
