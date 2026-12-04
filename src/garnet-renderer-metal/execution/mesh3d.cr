@@ -259,11 +259,11 @@ module Garnet::Metal::Execution
 
     # The fragment texture slots the 3D programs declare beyond the ones
     # `#draw_3d` and `#bind_frame_textures_3d` fill, which read white.
-    RESERVED_TEXTURES_3D = Graphics::Shaders::Mesh3D::HLSL_REGISTERS.compact_map { |(name, kind, _, _)|
+    RESERVED_TEXTURES_3D = Graphics::Shaders::Mesh3D::HLSL_REGISTERS.compact_map do |(name, kind, _, _)|
       next unless kind == :srv
       next if {"base", "sceneDepthImage", "shadowImage", "specularImage"}.includes?(name) || PHYSICAL_MAPS_3D.includes?(name)
       Graphics::Shaders::Mesh3D::BINDINGS[name].to_u64
-    }.uniq!.sort!
+    end.uniq!.sort!
 
     # A zero-filled buffer at least *vertices* × 16 bytes long, which stands
     # in for the vertex streams a mesh lacks.
