@@ -209,7 +209,8 @@ module Garnet::Metal::Execution
     # offset from `#stage_uniforms_3d`) and its material parameters at *parameters*.
     def draw_3d(encoder : M::RenderCommandEncoder, batch : Graphics::DrawBatch3D, shader : Shader3D,
                 streams : StaticArray(Buffer?, 9), indices : Buffer, texture : Texture,
-                maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture, uniforms : Tuple(M::Buffer, UInt64),
+                maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture,
+                lightmap : Tuple(Texture, Graphics::Sampler3D)?, uniforms : Tuple(M::Buffer, UInt64),
                 parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false, overdraw : Bool = false) : Nil
       draw = batch.draw
       material = draw.material
@@ -249,6 +250,11 @@ module Garnet::Metal::Execution
       RESERVED_TEXTURES_3D.each do |slot|
         encoder.set_fragment_texture_at_index(blank.handle, slot)
         encoder.set_fragment_sampler_state_at_index(@nearest, slot)
+      end
+      if baked = lightmap
+        slot = bindings["lightmapImage"].to_u64
+        encoder.set_fragment_texture_at_index(baked[0].handle, slot)
+        encoder.set_fragment_sampler_state_at_index(sampler_3d(baked[1].for_levels(baked[0].levels)), slot)
       end
       encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset_instance_count(
         M::PrimitiveType::Triangle, draw.mesh.indices.size.to_u64, M::IndexType::UInt32, indices.handle, 0_u64, batch.size.to_u64)
