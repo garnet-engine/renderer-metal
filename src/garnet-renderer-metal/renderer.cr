@@ -254,7 +254,8 @@ module Garnet::Metal
           material = draw.material
           uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !vertex_tint.nil?)
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
-            native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint.try(&.handle), draw.blend)
+            native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint.try(&.handle), draw.blend,
+            Graphics::Draw2DFragment.for(material))
         end
         @device.end_render
         if destination
