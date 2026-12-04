@@ -71,10 +71,162 @@
       "kind": "sampler2d",
       "set": 0,
       "binding": 8
+    },
+    {
+      "name": "lightmapImage",
+      "kind": "sampler2d",
+      "set": 0,
+      "binding": 10
     }
   ],
   "gl_blocks": {
     "parameters": "garnet_block9"
+  },
+  "hlsl": {
+    "shader_model": "5_1",
+    "entry_function": "main",
+    "registers": [
+      {
+        "name": "parameters",
+        "kind": "cbv",
+        "register": "b9",
+        "index": 9,
+        "space": 0
+      },
+      {
+        "name": "base",
+        "kind": "srv",
+        "register": "t0",
+        "index": 0,
+        "space": 0
+      },
+      {
+        "name": "base",
+        "kind": "sampler",
+        "register": "s0",
+        "index": 0,
+        "space": 0
+      },
+      {
+        "name": "shadowImage",
+        "kind": "srv",
+        "register": "t1",
+        "index": 1,
+        "space": 0
+      },
+      {
+        "name": "shadowImage",
+        "kind": "sampler",
+        "register": "s1",
+        "index": 1,
+        "space": 0
+      },
+      {
+        "name": "draw",
+        "kind": "cbv",
+        "register": "b2",
+        "index": 2,
+        "space": 0
+      },
+      {
+        "name": "metallicRoughnessMap",
+        "kind": "srv",
+        "register": "t3",
+        "index": 3,
+        "space": 0
+      },
+      {
+        "name": "metallicRoughnessMap",
+        "kind": "sampler",
+        "register": "s3",
+        "index": 3,
+        "space": 0
+      },
+      {
+        "name": "normalMap",
+        "kind": "srv",
+        "register": "t4",
+        "index": 4,
+        "space": 0
+      },
+      {
+        "name": "normalMap",
+        "kind": "sampler",
+        "register": "s4",
+        "index": 4,
+        "space": 0
+      },
+      {
+        "name": "occlusionMap",
+        "kind": "srv",
+        "register": "t5",
+        "index": 5,
+        "space": 0
+      },
+      {
+        "name": "occlusionMap",
+        "kind": "sampler",
+        "register": "s5",
+        "index": 5,
+        "space": 0
+      },
+      {
+        "name": "emissiveMap",
+        "kind": "srv",
+        "register": "t6",
+        "index": 6,
+        "space": 0
+      },
+      {
+        "name": "emissiveMap",
+        "kind": "sampler",
+        "register": "s6",
+        "index": 6,
+        "space": 0
+      },
+      {
+        "name": "specularImage",
+        "kind": "srv",
+        "register": "t7",
+        "index": 7,
+        "space": 0
+      },
+      {
+        "name": "specularImage",
+        "kind": "sampler",
+        "register": "s7",
+        "index": 7,
+        "space": 0
+      },
+      {
+        "name": "sceneDepthImage",
+        "kind": "srv",
+        "register": "t8",
+        "index": 8,
+        "space": 0
+      },
+      {
+        "name": "sceneDepthImage",
+        "kind": "sampler",
+        "register": "s8",
+        "index": 8,
+        "space": 0
+      },
+      {
+        "name": "lightmapImage",
+        "kind": "srv",
+        "register": "t10",
+        "index": 10,
+        "space": 0
+      },
+      {
+        "name": "lightmapImage",
+        "kind": "sampler",
+        "register": "s10",
+        "index": 10,
+        "space": 0
+      }
+    ]
   },
   "blocks": [
     {
@@ -94,7 +246,7 @@
     },
     {
       "name": "Draw3D",
-      "size": 12272,
+      "size": 12304,
       "fields": [
         {
           "name": "viewProjection",
@@ -255,6 +407,18 @@
           "size": 32,
           "count": 2,
           "stride": 16
+        },
+        {
+          "name": "lightmap",
+          "type": "float4",
+          "offset": 12272,
+          "size": 16
+        },
+        {
+          "name": "lightmapRect",
+          "type": "float4",
+          "offset": 12288,
+          "size": 16
         }
       ]
     }
