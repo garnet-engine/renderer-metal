@@ -71,6 +71,12 @@ struct Draw3D_std140
     _Array_std140_vector_float_4_2 sceneEnv;
     float4 lightmap;
     float4 lightmapRect;
+    float4x4 previousViewProjection;
+    float4x4 previousModel;
+    float4 probeBoundsMin;
+    float4 probeBoundsMax;
+    float4 probeGrid;
+    float4 clusterParams;
 };
 
 struct leftCutoutFragment_out

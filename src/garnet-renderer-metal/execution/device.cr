@@ -54,10 +54,22 @@ module Garnet::Metal::Execution
     MASK_BINDING_2D  = Draw2DShaders::BINDINGS["maskImage"].to_u64
     DRAW_BINDING_2D  = Draw2DShaders::BINDINGS["draw"].to_u64
     TINT_BINDING_2D  = Draw2DShaders::BINDINGS["vertexTint"].to_u64
+    AUX_BINDING_2D   = Draw2DShaders::BINDINGS["auxImage"].to_u64
     # Every 2D fragment stage's own parameter block shares this index.
     PARAMS_BINDING_2D = Graphics::Draw2DUniforms::PARAMS_BINDING.to_u64
     # Vertex streams follow the shader's buffer bindings.
     VERTEX_BUFFER_BASE_2D = 16_u64
+
+    def self.color_pixel_format(format : Graphics::ColorFormat) : M::PixelFormat
+      case format
+      in .rgba8?         then M::PixelFormat::RGBA8Unorm
+      in .rgba16_f?      then M::PixelFormat::RGBA16Float
+      in .r8?            then M::PixelFormat::R8Unorm
+      in .rg8?           then M::PixelFormat::RG8Unorm
+      in .rg16_f?        then M::PixelFormat::RG16Float
+      in .r11_g11_b10_f? then M::PixelFormat::RG11B10Float
+      end
+    end
 
     getter? closed = false
     @owner = Thread.current
@@ -70,6 +82,7 @@ module Garnet::Metal::Execution
     @present_fragment : M::Function?
     @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => M::RenderPipelineState
     @presentation_pipelines = {} of M::PixelFormat => M::RenderPipelineState
+    @compute_pipelines = {} of String => M::ComputePipelineState
     @nearest : M::SamplerState
     @linear : M::SamplerState
     @samplers_2d = {} of Graphics::Sampler => M::SamplerState
@@ -120,18 +133,123 @@ module Garnet::Metal::Execution
       end
     end
 
-    private def make_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1) : Texture
+    private def make_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false,
+                             color_format : Graphics::ColorFormat? = nil, levels = 1, storage = false) : Texture
       raise ArgumentError.new("Texture extent exceeds Metal baseline limit") unless 0 < width <= 16384 && 0 < height <= 16384
       descriptor = M::TextureDescriptor.new
       descriptor.texture_type = M::TextureType::Type2D
       descriptor.width = width.to_u64
       descriptor.height = height.to_u64
       # The sRGB format makes sampling and mip generation filter in linear light.
-      descriptor.pixel_format = hdr ? M::PixelFormat::RGBA16Float : srgb ? M::PixelFormat::RGBA8Unorm_sRGB : M::PixelFormat::RGBA8Unorm
+      descriptor.pixel_format = if fmt = color_format
+                                  Device.color_pixel_format(fmt)
+                                elsif hdr
+                                  M::PixelFormat::RGBA16Float
+                                elsif srgb
+                                  M::PixelFormat::RGBA8Unorm_sRGB
+                                else
+                                  M::PixelFormat::RGBA8Unorm
+                                end
       descriptor.mipmap_level_count = levels.to_u64
       descriptor.storage_mode = M::StorageMode::Private
-      descriptor.usage = target ? M::TextureUsage::ShaderRead | M::TextureUsage::RenderTarget : M::TextureUsage::ShaderRead
+      usage = M::TextureUsage::ShaderRead
+      usage |= M::TextureUsage::RenderTarget if target
+      usage |= M::TextureUsage::ShaderWrite if storage
+      descriptor.usage = usage
       Texture.new(self, @device.new_texture(descriptor), width, height, levels)
+    end
+
+    def make_storage_buffer(bytes : Bytes) : Buffer
+      M.autoreleasepool do
+        check
+        alloc = {bytes.size, 4}.max
+        raise ArgumentError.new("Invalid storage buffer extent") if alloc.to_u64 > @device.max_buffer_length
+        output = @device.new_buffer(alloc.to_u64)
+        output.write(bytes) unless bytes.empty?
+        Buffer.new(self, output)
+      end
+    end
+
+    def read_storage_buffer(buffer : Buffer, size : Int32) : Bytes
+      M.autoreleasepool do
+        check_resource(buffer)
+        @pending.last?.try(&.wait_until_completed)
+        settle
+        return Bytes.empty if size <= 0
+        buffer.handle.read(size)
+      end
+    end
+
+    def make_storage_image(width : Int32, height : Int32, format : Graphics::ColorFormat) : Texture
+      M.autoreleasepool do
+        check
+        make_texture(width, height, false, false, color_format: format, storage: true)
+      end
+    end
+
+    alias ComputeResource = Bytes | Buffer | Texture
+
+    def dispatch_compute(shader : Graphics::ComputeShader, groups : Tuple(Int32, Int32, Int32),
+                         bindings : Array(Tuple(Int32, ComputeResource))) : Nil
+      M.autoreleasepool do
+        check
+        raise Graphics::Error.new("Compute dispatch during an active render pass") if @active_output
+        pipeline = compute_pipeline(shader)
+        command = @queue.command_buffer.not_nil!
+        encoder = command.compute_encoder
+        temp_buffers = [] of M::Buffer
+        begin
+          encoder.pipeline = pipeline
+          bindings.each do |(slot, resource)|
+            bind_compute_resource(encoder, slot.to_u64, resource, temp_buffers)
+          end
+          wg = shader.workgroup_size
+          encoder.dispatch_threadgroups(
+            M::Size.new(width: groups[0].to_u64, height: groups[1].to_u64, depth: groups[2].to_u64),
+            M::Size.new(width: wg[0].to_u64, height: wg[1].to_u64, depth: wg[2].to_u64)
+          )
+        ensure
+          encoder.end_encoding
+        end
+        complete(command)
+        temp_buffers.each(&.close)
+      end
+    end
+
+    private def bind_compute_resource(encoder : M::ComputeCommandEncoder, slot : UInt64,
+                                      resource : ComputeResource, temp_buffers : Array(M::Buffer)) : Nil
+      case resource
+      when Bytes
+        if resource.size <= 4096
+          encoder.set_bytes_length_at_index(resource.to_unsafe.as(Void*), resource.size.to_u64, slot)
+          M.keep_alive(resource)
+        else
+          buf = @device.new_buffer(resource.size.to_u64)
+          buf.write(resource)
+          temp_buffers << buf
+          encoder.buffer(buf, 0_u64, slot)
+        end
+      when Buffer
+        check_resource(resource)
+        encoder.buffer(resource.handle, 0_u64, slot)
+      when Texture
+        check_resource(resource)
+        encoder.set_texture_at_index(resource.handle, slot)
+        encoder.set_sampler_state_at_index(@nearest, slot)
+      end
+    end
+
+    private def compute_pipeline(shader : Graphics::ComputeShader) : M::ComputePipelineState
+      source = metal_source(shader)
+      key = "#{shader.metal_function}:#{source.hash}"
+      @compute_pipelines[key] ||= begin
+        fn = @device.new_library(source).new_function(shader.metal_function)
+        begin
+          @device.new_compute_pipeline(fn)
+        ensure
+          fn.close
+        end
+      end
     end
 
     # Uploads level 0 and, with *levels* > 1, generates the rest of the chain.
@@ -286,7 +404,7 @@ module Garnet::Metal::Execution
           check_resource(destination)
           raise ArgumentError.new("Render destination extent mismatch") unless destination.width == width && destination.height == height
         end
-        output = destination || make_texture(width, height, false, true, hdr: format.hdr?)
+        output = destination || make_texture(width, height, false, true, color_format: format)
         pass = M::RenderPassDescriptor.new
         attachment = pass.color_attachments.object_at_indexed_subscript(0_u64)
         attachment.texture = output.handle
@@ -308,7 +426,7 @@ module Garnet::Metal::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver,
-             fragment = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty)
+             fragment = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty, aux : Texture? = nil)
       M.autoreleasepool do
         check
         encoder = @encoder || raise Graphics::Error.new("No active render pass")
@@ -319,6 +437,7 @@ module Garnet::Metal::Execution
         check_resource(texture)
         check_resource(mask) if mask
         check_resource(vertex_tint) if vertex_tint
+        check_resource(aux) if aux
         raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
         encoder.set_render_pipeline_state(pipeline_2d(@active_format, fragment, blend))
         encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, VERTEX_BUFFER_BASE_2D)
@@ -335,6 +454,8 @@ module Garnet::Metal::Execution
         encoder.set_fragment_sampler_state_at_index(filter, IMAGE_BINDING_2D)
         encoder.set_fragment_texture_at_index((mask || texture).handle, MASK_BINDING_2D)
         encoder.set_fragment_sampler_state_at_index(filter, MASK_BINDING_2D)
+        encoder.set_fragment_texture_at_index((aux || texture).handle, AUX_BINDING_2D)
+        encoder.set_fragment_sampler_state_at_index(@nearest, AUX_BINDING_2D)
         encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
       end
     end
@@ -426,6 +547,8 @@ module Garnet::Metal::Execution
         @presents.clear
         close_timing
         @pipelines.each_value(&.close)
+        @compute_pipelines.each_value(&.close)
+        @compute_pipelines.clear
         close_3d
         @presentation_pipelines.each_value(&.close)
         @draw2d_vertex.close
@@ -455,7 +578,7 @@ module Garnet::Metal::Execution
       descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(fragment.shader)
       descriptor.vertex_descriptor = vertex_descriptor_2d
       attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
-      attachment.pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
+      attachment.pixel_format = Device.color_pixel_format(format)
       attachment.blending_enabled = true
       attachment.source_alpha_blend_factor = M::BlendFactor::One
       Graphics::DirectBlend.each do |mode|

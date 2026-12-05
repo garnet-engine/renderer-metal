@@ -3,9 +3,10 @@ module Garnet::Metal::Execution
     getter handle : M::RenderPipelineState
     getter blended : M::RenderPipelineState
     getter additive : M::RenderPipelineState
+    getter multiply : M::RenderPipelineState
     getter format : Graphics::ColorFormat
 
-    def initialize(device, @handle, @blended, @additive, @format)
+    def initialize(device, @handle, @blended, @additive, @multiply, @format)
       super(device)
     end
 
@@ -14,6 +15,7 @@ module Garnet::Metal::Execution
       @handle.close
       @blended.close
       @additive.close
+      @multiply.close
       @released = true
     end
   end
@@ -35,33 +37,42 @@ module Garnet::Metal::Execution
     @active_scene_depth_3d : Texture?
     @active_ssao_3d : Texture?
     @samplers_3d = {} of Graphics::Sampler3D => M::SamplerState
-    @material_shaders_3d = {} of Tuple(Graphics::Fragment3D, Graphics::ColorFormat, Int32) => Shader3D
+    @material_shaders_3d = {} of Tuple(Graphics::Vertex3D?, Graphics::Fragment3D?, Graphics::ColorFormat, Int32) => Shader3D
     # Multisampled color attachments by extent, sample count and format, and
     # multisampled depth attachments by extent and sample count.
     @msaa_colors_3d = {} of Tuple(Int32, Int32, Int32, Graphics::ColorFormat) => Texture
     @msaa_depths_3d = {} of Tuple(Int32, Int32, Int32) => Texture
     @vertex_function_3d : M::Function?
+    @custom_vertex_functions_3d = {} of Graphics::Vertex3D => M::Function
     @zero_vertices_3d : M::Buffer?
     @zero_vertices_size_3d = 0
 
     # Vertex streams bind after the stage's own buffers (Draw3D at
     # `Mesh3D::BINDINGS["draw"]`, parameters at 9).
     VERTEX_BUFFER_BASE_3D = 16_u64
-    # Bytes per vertex of each stream, by attribute location: position, UV,
-    # normal, joint indices, joint weights, color.
-    # Position, UV set 0, normal, joints, weights, colour and UV sets 1-3.
-    VERTEX_STRIDES_3D = {12_u64, 8_u64, 12_u64, 16_u64, 16_u64, 16_u64, 8_u64, 8_u64, 8_u64}
+    # Position, UV set 0, normal, joints, weights, colour, UV sets 1-3, and tangent (location 9).
+    VERTEX_STRIDES_3D = {12_u64, 8_u64, 12_u64, 16_u64, 16_u64, 16_u64, 8_u64, 8_u64, 8_u64, 16_u64}
     VERTEX_FORMATS_3D = {M::VertexFormat::Float3, M::VertexFormat::Float2, M::VertexFormat::Float3,
                          M::VertexFormat::Float4, M::VertexFormat::Float4, M::VertexFormat::Float4,
-                         M::VertexFormat::Float2, M::VertexFormat::Float2, M::VertexFormat::Float2}
+                         M::VertexFormat::Float2, M::VertexFormat::Float2, M::VertexFormat::Float2,
+                         M::VertexFormat::Float4}
     # Constant-buffer offsets must be 256-byte aligned.
     UNIFORM_ALIGNMENT_3D = 256
 
     # The pipelines of fragment *program* (the built-in mesh3d fragment when
-    # nil) for *format* and *samples* per pixel.
-    def shader_3d(program : Graphics::Fragment3D?, format : Graphics::ColorFormat, samples : Int32 = 1) : Shader3D
-      if program
-        @material_shaders_3d[{program, format, samples}] ||= make_3d_shader(metal_source(program), program.metal_function, format, samples)
+    # nil) and optional custom vertex *vertex* for *format* and *samples* per pixel.
+    def shader_3d(program : Graphics::Fragment3D?, format : Graphics::ColorFormat, samples : Int32 = 1,
+                  *, vertex : Graphics::Vertex3D? = nil) : Shader3D
+      if program || vertex
+        @material_shaders_3d[{vertex, program, format, samples}] ||= begin
+          frag_source, frag_fn = if program
+                                   {metal_source(program), program.metal_function}
+                                 else
+                                   entry = Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT
+                                   {metal_source(entry), entry.metal_function}
+                                 end
+          make_3d_shader(frag_source, frag_fn, format, samples, vertex: vertex)
+        end
       else
         entry = Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT
         @default_shaders_3d[{format, samples}] ||= make_3d_shader(metal_source(entry), entry.metal_function, format, samples)
@@ -102,7 +113,7 @@ module Garnet::Metal::Execution
           check_resource(destination)
           raise ArgumentError.new("3D render destination extent mismatch") unless destination.width == width && destination.height == height
         end
-        output = destination || make_texture(width, height, false, true, hdr: format.hdr?)
+        output = destination || make_texture(width, height, false, true, color_format: format)
         begin
           command = @queue.command_buffer.not_nil!
           depth_texture = depth_texture_3d(width, height)
@@ -208,7 +219,7 @@ module Garnet::Metal::Execution
     # Draws *batch* with its packed Draw3D block at *uniforms* (a buffer and
     # offset from `#stage_uniforms_3d`) and its material parameters at *parameters*.
     def draw_3d(encoder : M::RenderCommandEncoder, batch : Graphics::DrawBatch3D, shader : Shader3D,
-                streams : StaticArray(Buffer?, 9), indices : Buffer, texture : Texture,
+                streams : StaticArray(Buffer?, 10), indices : Buffer, texture : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture,
                 lightmap : Tuple(Texture, Graphics::Sampler3D)?, uniforms : Tuple(M::Buffer, UInt64),
                 parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false, overdraw : Bool = false) : Nil
@@ -217,6 +228,7 @@ module Garnet::Metal::Execution
       check_resource(shader)
       pipeline = case
                  when overdraw, material.alpha.additive? then shader.additive
+                 when material.alpha.multiply?           then shader.multiply
                  when material.alpha.blend?              then shader.blended
                  else                                         shader.handle
                  end
@@ -233,6 +245,7 @@ module Garnet::Metal::Execution
       encoder.set_vertex_buffer_offset_at_index(buffer, offset, bindings["draw"].to_u64)
       encoder.set_fragment_buffer_offset_at_index(buffer, offset, bindings["draw"].to_u64)
       if values = parameters
+        encoder.set_vertex_buffer_offset_at_index(values[0], values[1], PARAMETER_BINDING_3D)
         encoder.set_fragment_buffer_offset_at_index(values[0], values[1], PARAMETER_BINDING_3D)
       end
       base = bindings["base"].to_u64
@@ -267,7 +280,8 @@ module Garnet::Metal::Execution
     # `#draw_3d` and `#bind_frame_textures_3d` fill, which read white.
     RESERVED_TEXTURES_3D = Graphics::Shaders::Mesh3D::HLSL_REGISTERS.compact_map do |(name, kind, _, _)|
       next unless kind == :srv
-      next if {"base", "sceneDepthImage", "shadowImage", "specularImage"}.includes?(name) || PHYSICAL_MAPS_3D.includes?(name)
+      next if {"base", "sceneDepthImage", "shadowImage", "specularImage", "probeVolumeImage", "clusterDataImage"}.includes?(name) ||
+              PHYSICAL_MAPS_3D.includes?(name)
       Graphics::Shaders::Mesh3D::BINDINGS[name].to_u64
     end.uniq!.sort!
 
@@ -294,7 +308,7 @@ module Garnet::Metal::Execution
     # packed `EdgeUniforms` block.
     def draw_edges_3d(encoder : M::RenderCommandEncoder, format : Graphics::ColorFormat, uniforms : Bytes, samples : Int32 = 1) : Nil
       pipeline = @edge_pipelines_3d[{format, samples}] ||= screen_pipeline_3d(EdgeShaders::EDGES_VERTEX, EdgeShaders::EDGES_FRAGMENT,
-        format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm, blend: true, samples: samples)
+        Device.color_pixel_format(format), blend: true, samples: samples)
       encoder.set_render_pipeline_state(pipeline)
       encoder.set_cull_mode(M::CullMode::None)
       bind_screen_texture_3d(encoder, @active_depth_3d.not_nil!, EdgeShaders::BINDINGS["depthImage"])
@@ -317,7 +331,7 @@ module Garnet::Metal::Execution
     # Blurs raw AO bilaterally and darkens the color attachment in phase 1.
     def draw_ssao_blur_3d(encoder : M::RenderCommandEncoder, format : Graphics::ColorFormat, uniforms : Bytes, samples : Int32 = 1) : Nil
       pipeline = @ssao_blur_pipelines_3d[{format, samples}] ||= screen_pipeline_3d(SsaoShaders::SSAO_VERTEX, SsaoShaders::SSAO_BLUR_FRAGMENT,
-        format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm, blend: true, samples: samples)
+        Device.color_pixel_format(format), blend: true, samples: samples)
       encoder.set_render_pipeline_state(pipeline)
       encoder.set_cull_mode(M::CullMode::None)
       bind_screen_texture_3d(encoder, @active_depth_3d.not_nil!, SsaoShaders::BINDINGS["depthImage"])
@@ -405,29 +419,37 @@ module Garnet::Metal::Execution
       buffer
     end
 
-    # Binds the shadow atlas and specular environment shared by every draw of a pass.
-    def bind_frame_textures_3d(encoder, shadow : Texture, specular : Texture) : Nil
+    # Binds the shadow atlas, specular environment, SH9 probe volume, and
+    # Forward+ extra-light table shared by every draw of a pass.
+    def bind_frame_textures_3d(encoder, shadow : Texture, specular : Texture,
+                               probe_volume : Texture? = nil, cluster_data : Texture? = nil) : Nil
       bindings = Graphics::Shaders::Mesh3D::BINDINGS
       encoder.set_fragment_texture_at_index(shadow.handle, bindings["shadowImage"].to_u64)
       encoder.set_fragment_sampler_state_at_index(@nearest, bindings["shadowImage"].to_u64)
       encoder.set_fragment_texture_at_index(specular.handle, bindings["specularImage"].to_u64)
       encoder.set_fragment_sampler_state_at_index(sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)), bindings["specularImage"].to_u64)
+      encoder.set_fragment_texture_at_index((probe_volume || shadow).handle, bindings["probeVolumeImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(@nearest, bindings["probeVolumeImage"].to_u64)
+      encoder.set_fragment_texture_at_index((cluster_data || shadow).handle, bindings["clusterDataImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(@nearest, bindings["clusterDataImage"].to_u64)
     end
 
-    private def make_3d_shader(source : String, fragment : String, format : Graphics::ColorFormat, samples : Int32) : Shader3D
+    private def make_3d_shader(source : String, fragment : String, format : Graphics::ColorFormat, samples : Int32,
+                               *, vertex : Graphics::Vertex3D? = nil) : Shader3D
       check
       M.autoreleasepool do
         library = @device.new_library(source)
         descriptor = M::RenderPipelineDescriptor.new
         raster_samples_3d(descriptor, samples)
-        descriptor.vertex_function = vertex_function_3d
+        descriptor.vertex_function = vertex ? custom_vertex_function_3d(vertex) : vertex_function_3d
         descriptor.fragment_function = library.new_function(fragment)
         descriptor.vertex_descriptor = vertex_descriptor_3d
         attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
-        attachment.pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
+        attachment.pixel_format = Device.color_pixel_format(format)
         descriptor.depth_attachment_pixel_format = M::PixelFormat::Depth32Float
         opaque = @device.new_render_pipeline(descriptor)
         blended = nil.as(M::RenderPipelineState?)
+        additive = nil.as(M::RenderPipelineState?)
         begin
           attachment.blending_enabled = true
           attachment.source_rgb_blend_factor = M::BlendFactor::One
@@ -440,13 +462,23 @@ module Garnet::Metal::Execution
           attachment.source_alpha_blend_factor = M::BlendFactor::Zero
           attachment.destination_alpha_blend_factor = M::BlendFactor::One
           additive = @device.new_render_pipeline(descriptor)
-          Shader3D.new(self, opaque, blended, additive, format)
+          attachment.source_rgb_blend_factor = M::BlendFactor::DestinationColor
+          attachment.destination_rgb_blend_factor = M::BlendFactor::Zero
+          attachment.source_alpha_blend_factor = M::BlendFactor::Zero
+          attachment.destination_alpha_blend_factor = M::BlendFactor::One
+          multiply = @device.new_render_pipeline(descriptor)
+          Shader3D.new(self, opaque, blended, additive, multiply, format)
         rescue error
+          additive.try(&.close)
           blended.try(&.close)
           opaque.close
           raise error
         end
       end
+    end
+
+    private def custom_vertex_function_3d(vertex : Graphics::Vertex3D) : M::Function
+      @custom_vertex_functions_3d[vertex] ||= @device.new_library(metal_source(vertex)).new_function(vertex.metal_function)
     end
 
     # Sets the pipeline's rasterization sample count, which must match its
@@ -464,7 +496,7 @@ module Garnet::Metal::Execution
         oldest = @msaa_colors_3d.first_key
         @msaa_colors_3d.delete(oldest).try(&.close)
       end
-      pixel_format = format.hdr? ? M::PixelFormat::RGBA16Float : M::PixelFormat::RGBA8Unorm
+      pixel_format = Device.color_pixel_format(format)
       @msaa_colors_3d[key] = make_msaa_texture_3d(width, height, samples, pixel_format)
     end
 
@@ -632,6 +664,8 @@ module Garnet::Metal::Execution
       @uniform_ring_3d.clear
       @vertex_function_3d.try(&.close)
       @vertex_function_3d = nil
+      @custom_vertex_functions_3d.each_value(&.close)
+      @custom_vertex_functions_3d.clear
       @zero_vertices_3d.try(&.close)
       @zero_vertices_3d = nil
       @zero_vertices_size_3d = 0
