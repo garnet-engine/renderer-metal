@@ -77,6 +77,11 @@ struct Draw3D_std140
     float4 probeBoundsMax;
     float4 probeGrid;
     float4 clusterParams;
+    float4 reflectionBoundsMin;
+    float4 reflectionBoundsMax;
+    float4 reflectionOrigin;
+    _Array_std140_vector_float_4_2 morphWeights;
+    float4 morphParams;
 };
 
 struct leftCutoutFragment_out

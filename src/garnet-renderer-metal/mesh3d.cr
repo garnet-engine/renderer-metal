@@ -11,6 +11,7 @@ module Garnet::Metal
       Array(Tuple(Execution::Texture, Graphics::Sampler3D)),
       Int32,
       Int32?,
+      Execution::Texture?,
     )
     @uniforms_3d = Graphics::Mesh3DUniforms.new
     @uniform_bytes_3d = IO::Memory.new
@@ -43,7 +44,8 @@ module Garnet::Metal
         cascade_shadow: cascades, destination: destination, msaa: frame.msaa, debug_view: frame.debug_view,
         pass_name: @timed_pass || pass_name_3d(frame),
         previous_view_projection: frame.previous_view_projection,
-        probe_volume: frame.probe_volume)
+        probe_volume: frame.probe_volume,
+        reflection_probe: frame.active_reflection_probe)
     end
 
     # The GPU timing name of *frame*'s own passes.
@@ -72,7 +74,8 @@ module Garnet::Metal
                   debug_view : Graphics::DebugView3D = Graphics::DebugView3D::Lit,
                   pass_name : String? = "scene",
                   previous_view_projection : Garnet::Math::Mat4? = nil,
-                  probe_volume : Graphics::ProbeVolume3D? = nil) : Graphics::Texture
+                  probe_volume : Graphics::ProbeVolume3D? = nil,
+                  reflection_probe : Graphics::ReflectionProbe3D? = nil) : Graphics::Texture
       check
       debug_view = Graphics::DebugView3D::Lit unless output.color?
       unless Graphics::RenderTarget::MSAA_COUNTS.includes?(msaa)
@@ -99,7 +102,7 @@ module Garnet::Metal
                    end
           phases = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(batches) : {batches, [] of Graphics::DrawBatch3D}
           lighting = environment.uniforms(eye)
-          specular = prepare(environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+          specular = prepare(reflection_probe.try(&.environment) || environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
           shadow_texture = prepare(shadow_atlas.try(&.[0]) || shadow.try(&.[1]) || Graphics::Drawing.white)
           probe_texture = prepare(probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
           cluster_texture = prepare(environment.extra_lights_texture || Graphics::Drawing.white)
@@ -115,7 +118,7 @@ module Garnet::Metal
             shadow_view: shadow.try(&.[0].shader_transform) || Garnet::Math::Mat4.identity, shadow: shadow_params,
             clip_plane: clip_plane, inverse_view_projection: inv_vp, shadow_bottom_up: false, debug_view: debug_view,
             previous_view_projection: previous_view_projection, probe_volume: probe_volume,
-            extra_light_count: environment.extra_light_count)
+            extra_light_count: environment.extra_light_count, reflection_probe: reflection_probe)
           staged = @uniform_bytes_3d
           staged.clear
           # Materials without physical maps (most) share one list of blanks.
@@ -160,7 +163,8 @@ module Garnet::Metal
                                    values.with_bytes { |bytes| staged.write(bytes) }
                                    at
                                  end
-              prepared << {batch, streams, upload(mesh.indices, @indices), texture, maps, offset, parameter_offset}
+              morph_tex = mesh.morph_atlas_texture.try { |atlas| prepare(atlas).handle }
+              prepared << {batch, streams, upload(mesh.indices, @indices), texture, maps, offset, parameter_offset, morph_tex}
             end
           end
           uniform_buffer = @device.stage_uniforms_3d(staged.to_slice) unless prepared.empty?
@@ -187,7 +191,7 @@ module Garnet::Metal
             end
             @device.bind_frame_textures_3d(encoder, shadow_texture.handle, specular.handle,
               probe_texture.handle, cluster_texture.handle)
-            prepared.each_with_index do |(batch, streams, indices, texture, maps, offset, parameter_offset), i|
+            prepared.each_with_index do |(batch, streams, indices, texture, maps, offset, parameter_offset, morph_tex), i|
               next if (phase == 0) != (i < split)
               # Debug views shade every batch with the built-in program.
               program = output.color? && debug_view.lit? ? batch.draw.material.program : nil
@@ -197,7 +201,7 @@ module Garnet::Metal
                 prepare(Graphics::Drawing.white).handle,
                 batch.draw.material.lightmap.try { |lightmap| {prepare(lightmap.texture).handle, lightmap.sampler} },
                 {buffer, offset.to_u64}, parameter_offset.try { |start| {buffer, start.to_u64} }, flip_cull: flip_cull,
-                overdraw: debug_view.overdraw?)
+                overdraw: debug_view.overdraw?, morph_targets: morph_tex)
             end
           end
           prepared.clear

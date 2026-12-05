@@ -74,6 +74,11 @@ layout(std140) uniform garnet_block2
     vec4 probeBoundsMax;
     vec4 probeGrid;
     vec4 clusterParams;
+    vec4 reflectionBoundsMin;
+    vec4 reflectionBoundsMax;
+    vec4 reflectionOrigin;
+    _Array_std140_vector_float_4_2 morphWeights;
+    vec4 morphParams;
 } draw;
 
 in vec3 garnet_varying0;
