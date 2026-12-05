@@ -222,7 +222,8 @@ module Garnet::Metal::Execution
                 streams : StaticArray(Buffer?, 10), indices : Buffer, texture : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture,
                 lightmap : Tuple(Texture, Graphics::Sampler3D)?, uniforms : Tuple(M::Buffer, UInt64),
-                parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false, overdraw : Bool = false) : Nil
+                parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false, overdraw : Bool = false,
+                *, morph_targets : Texture? = nil) : Nil
       draw = batch.draw
       material = draw.material
       check_resource(shader)
@@ -269,6 +270,9 @@ module Garnet::Metal::Execution
         encoder.set_fragment_texture_at_index(baked[0].handle, slot)
         encoder.set_fragment_sampler_state_at_index(sampler_3d(baked[1].for_levels(baked[0].levels)), slot)
       end
+      morph_slot = bindings["morphTargetsImage"].to_u64
+      encoder.set_vertex_texture_at_index((morph_targets || blank).handle, morph_slot)
+      encoder.set_vertex_sampler_state_at_index(@nearest, morph_slot)
       encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset_instance_count(
         M::PrimitiveType::Triangle, draw.mesh.indices.size.to_u64, M::IndexType::UInt32, indices.handle, 0_u64, batch.size.to_u64)
     end
@@ -280,7 +284,7 @@ module Garnet::Metal::Execution
     # `#draw_3d` and `#bind_frame_textures_3d` fill, which read white.
     RESERVED_TEXTURES_3D = Graphics::Shaders::Mesh3D::HLSL_REGISTERS.compact_map do |(name, kind, _, _)|
       next unless kind == :srv
-      next if {"base", "sceneDepthImage", "shadowImage", "specularImage", "probeVolumeImage", "clusterDataImage"}.includes?(name) ||
+      next if {"base", "sceneDepthImage", "shadowImage", "specularImage", "probeVolumeImage", "clusterDataImage", "morphTargetsImage"}.includes?(name) ||
               PHYSICAL_MAPS_3D.includes?(name)
       Graphics::Shaders::Mesh3D::BINDINGS[name].to_u64
     end.uniq!.sort!

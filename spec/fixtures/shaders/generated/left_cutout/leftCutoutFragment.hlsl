@@ -72,6 +72,11 @@ cbuffer Draw3D_std140 : register(b2, space0)
     float4 draw_probeBoundsMax : packoffset(c778);
     float4 draw_probeGrid : packoffset(c779);
     float4 draw_clusterParams : packoffset(c780);
+    float4 draw_reflectionBoundsMin : packoffset(c781);
+    float4 draw_reflectionBoundsMax : packoffset(c782);
+    float4 draw_reflectionOrigin : packoffset(c783);
+    _Array_std140_vector_float_4_2 draw_morphWeights : packoffset(c784);
+    float4 draw_morphParams : packoffset(c786);
 };
 
 

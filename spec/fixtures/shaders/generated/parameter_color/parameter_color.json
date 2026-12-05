@@ -89,6 +89,12 @@
       "kind": "sampler2d",
       "set": 0,
       "binding": 12
+    },
+    {
+      "name": "morphTargetsImage",
+      "kind": "sampler2d",
+      "set": 0,
+      "binding": 13
     }
   ],
   "gl_blocks": {
@@ -265,6 +271,20 @@
         "register": "s12",
         "index": 12,
         "space": 0
+      },
+      {
+        "name": "morphTargetsImage",
+        "kind": "srv",
+        "register": "t13",
+        "index": 13,
+        "space": 0
+      },
+      {
+        "name": "morphTargetsImage",
+        "kind": "sampler",
+        "register": "s13",
+        "index": 13,
+        "space": 0
       }
     ]
   },
@@ -286,7 +306,7 @@
     },
     {
       "name": "Draw3D",
-      "size": 12496,
+      "size": 12592,
       "fields": [
         {
           "name": "viewProjection",
@@ -494,6 +514,38 @@
           "name": "clusterParams",
           "type": "float4",
           "offset": 12480,
+          "size": 16
+        },
+        {
+          "name": "reflectionBoundsMin",
+          "type": "float4",
+          "offset": 12496,
+          "size": 16
+        },
+        {
+          "name": "reflectionBoundsMax",
+          "type": "float4",
+          "offset": 12512,
+          "size": 16
+        },
+        {
+          "name": "reflectionOrigin",
+          "type": "float4",
+          "offset": 12528,
+          "size": 16
+        },
+        {
+          "name": "morphWeights",
+          "type": "float4",
+          "offset": 12544,
+          "size": 32,
+          "count": 2,
+          "stride": 16
+        },
+        {
+          "name": "morphParams",
+          "type": "float4",
+          "offset": 12576,
           "size": 16
         }
       ]
