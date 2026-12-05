@@ -66,6 +66,12 @@ cbuffer Draw3D_std140 : register(b2, space0)
     _Array_std140_vector_float_4_2 draw_sceneEnv : packoffset(c765);
     float4 draw_lightmap : packoffset(c767);
     float4 draw_lightmapRect : packoffset(c768);
+    column_major float4x4 draw_previousViewProjection : packoffset(c769);
+    column_major float4x4 draw_previousModel : packoffset(c773);
+    float4 draw_probeBoundsMin : packoffset(c777);
+    float4 draw_probeBoundsMax : packoffset(c778);
+    float4 draw_probeGrid : packoffset(c779);
+    float4 draw_clusterParams : packoffset(c780);
 };
 
 
@@ -82,6 +88,9 @@ struct SPIRV_Cross_Input
     float2 garnet_link5 : TEXCOORD5;
     float2 garnet_link6 : TEXCOORD6;
     float2 garnet_link7 : TEXCOORD7;
+    float4 garnet_link8 : TEXCOORD8;
+    float4 garnet_link9 : TEXCOORD9;
+    float4 garnet_link10 : TEXCOORD10;
     float4 garnet_link_position : SV_Position;
 };
 

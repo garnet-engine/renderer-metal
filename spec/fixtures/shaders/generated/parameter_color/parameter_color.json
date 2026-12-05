@@ -77,6 +77,18 @@
       "kind": "sampler2d",
       "set": 0,
       "binding": 10
+    },
+    {
+      "name": "probeVolumeImage",
+      "kind": "sampler2d",
+      "set": 0,
+      "binding": 11
+    },
+    {
+      "name": "clusterDataImage",
+      "kind": "sampler2d",
+      "set": 0,
+      "binding": 12
     }
   ],
   "gl_blocks": {
@@ -225,6 +237,34 @@
         "register": "s10",
         "index": 10,
         "space": 0
+      },
+      {
+        "name": "probeVolumeImage",
+        "kind": "srv",
+        "register": "t11",
+        "index": 11,
+        "space": 0
+      },
+      {
+        "name": "probeVolumeImage",
+        "kind": "sampler",
+        "register": "s11",
+        "index": 11,
+        "space": 0
+      },
+      {
+        "name": "clusterDataImage",
+        "kind": "srv",
+        "register": "t12",
+        "index": 12,
+        "space": 0
+      },
+      {
+        "name": "clusterDataImage",
+        "kind": "sampler",
+        "register": "s12",
+        "index": 12,
+        "space": 0
       }
     ]
   },
@@ -246,7 +286,7 @@
     },
     {
       "name": "Draw3D",
-      "size": 12304,
+      "size": 12496,
       "fields": [
         {
           "name": "viewProjection",
@@ -418,6 +458,42 @@
           "name": "lightmapRect",
           "type": "float4",
           "offset": 12288,
+          "size": 16
+        },
+        {
+          "name": "previousViewProjection",
+          "type": "float4x4",
+          "offset": 12304,
+          "size": 64
+        },
+        {
+          "name": "previousModel",
+          "type": "float4x4",
+          "offset": 12368,
+          "size": 64
+        },
+        {
+          "name": "probeBoundsMin",
+          "type": "float4",
+          "offset": 12432,
+          "size": 16
+        },
+        {
+          "name": "probeBoundsMax",
+          "type": "float4",
+          "offset": 12448,
+          "size": 16
+        },
+        {
+          "name": "probeGrid",
+          "type": "float4",
+          "offset": 12464,
+          "size": 16
+        },
+        {
+          "name": "clusterParams",
+          "type": "float4",
+          "offset": 12480,
           "size": 16
         }
       ]

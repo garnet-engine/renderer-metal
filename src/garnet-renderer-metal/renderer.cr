@@ -74,10 +74,67 @@ module Garnet::Metal
     @textures = {} of UInt64 => TextureEntry
     @floats = {} of UInt64 => CacheEntry(Graphics::Stream(Float32))
     @indices = {} of UInt64 => CacheEntry(Graphics::Stream(UInt32))
+    @storage_buffers = {} of UInt64 => Tuple(WeakRef(Graphics::StorageBuffer), Execution::Buffer)
+    @storage_images = {} of UInt64 => Tuple(WeakRef(Graphics::StorageImage), Execution::Texture)
     @closed = false
     @owner = Thread.current
     @frame_targets : Graphics::TransientTargets?
     @borrowing_targets = false
+
+    def features : Graphics::RendererFeatures
+      Graphics::RendererFeatures.modern
+    end
+
+    def dispatch_compute(pass : Graphics::ComputePass) : Nil
+      check
+      bound = Array(Tuple(Int32, Execution::Device::ComputeResource)).new(pass.bindings.size)
+      pass.bindings.each do |entry|
+        resource : Execution::Device::ComputeResource = case value = entry.resource
+        when Bytes                   then value
+        when Graphics::StorageBuffer then prepare_storage_buffer(value)
+        when Graphics::StorageImage  then prepare_storage_image(value)
+        when Graphics::Texture       then prepare(value).handle
+        else                              raise ArgumentError.new("Unsupported compute resource #{value.class}")
+        end
+        bound << {entry.binding, resource}
+      end
+      @device.dispatch_compute(pass.shader, {pass.groups_x, pass.groups_y, pass.groups_z}, bound)
+    end
+
+    def readback_storage(buffer : Graphics::StorageBuffer) : Bytes
+      check
+      key = Graphics.cache_key(buffer)
+      if entry = @storage_buffers[key]?
+        if entry[0].value.try(&.same?(buffer))
+          return @device.read_storage_buffer(entry[1], buffer.byte_size)
+        end
+      end
+      buffer.bytes.dup
+    end
+
+    private def prepare_storage_buffer(buffer : Graphics::StorageBuffer) : Execution::Buffer
+      key = Graphics.cache_key(buffer)
+      if entry = @storage_buffers[key]?
+        return entry[1] if entry[0].value.try(&.same?(buffer))
+        entry[1].close
+        @storage_buffers.delete(key)
+      end
+      handle = @device.make_storage_buffer(buffer.bytes)
+      @storage_buffers[key] = {WeakRef.new(buffer), handle}
+      handle
+    end
+
+    private def prepare_storage_image(image : Graphics::StorageImage) : Execution::Texture
+      key = Graphics.cache_key(image)
+      if entry = @storage_images[key]?
+        return entry[1] if entry[0].value.try(&.same?(image))
+        entry[1].close
+        @storage_images.delete(key)
+      end
+      handle = @device.make_storage_image(image.width, image.height, image.format)
+      @storage_images[key] = {WeakRef.new(image), handle}
+      handle
+    end
 
     # Color outputs produced in the block may be overwritten by subsequent
     # frames. Present, composite or read them before returning from the block.
@@ -223,15 +280,7 @@ module Garnet::Metal
       render_scope { frame_output(target) { |destination| render_into(draws, target, destination) } }
     end
 
-    @prepared_2d = [] of Tuple(
-      Graphics::Draw,
-      Execution::Buffer,
-      Execution::Buffer,
-      Execution::Buffer,
-      NativeTexture,
-      NativeTexture?,
-      NativeTexture?,
-    )
+    @prepared_2d = [] of Tuple(Graphics::Draw, Execution::Buffer, Execution::Buffer, Execution::Buffer, NativeTexture, NativeTexture?, NativeTexture?, NativeTexture?)
 
     private def render_into(draws : Enumerable(Graphics::Draw), target : Graphics::RenderTarget, destination : Graphics::Texture?) : Graphics::Texture
       check
@@ -243,19 +292,20 @@ module Garnet::Metal
         prepared << {draw, upload(draw.mesh.positions, @floats), upload(draw.mesh.uvs, @floats),
                      upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture),
                      draw.material.secondary_texture.try { |texture| prepare(texture) },
-                     draw.mesh.vertex_tint.try { |tint| prepare(tint.texture) }}
+                     draw.mesh.vertex_tint.try { |tint| prepare(tint.texture) },
+                     draw.material.aux_texture.try { |texture| prepare(texture) }}
       end
       handle = nil.as(Execution::Texture?)
       begin
         handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle },
           format: target.format, name: @timed_pass || "2d")
         prepared.each do |entry|
-          draw, positions, uvs, indices, native, mask_native, vertex_tint = entry
+          draw, positions, uvs, indices, native, mask_native, vertex_tint, aux_native = entry
           material = draw.material
           uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !vertex_tint.nil?)
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
             native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint.try(&.handle), draw.blend,
-            Graphics::Draw2DFragment.for(material), params: @uniforms_2d.params)
+            Graphics::Draw2DFragment.for(material), params: @uniforms_2d.params, aux: aux_native.try(&.handle))
         end
         @device.end_render
         if destination
@@ -294,6 +344,16 @@ module Garnet::Metal
       end
       collect_streams(@floats, 1_u8)
       collect_streams(@indices, 2_u8)
+      @storage_buffers.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].close if dead
+        dead
+      end
+      @storage_images.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].close if dead
+        dead
+      end
       trim_resident_storage
     end
 
@@ -303,6 +363,10 @@ module Garnet::Metal
       @frame_targets.try(&.clear)
       @textures.each_value { |entry| entry.native.handle.close }
       @textures.clear
+      @storage_buffers.each_value { |entry| entry[1].close }
+      @storage_buffers.clear
+      @storage_images.each_value { |entry| entry[1].close }
+      @storage_images.clear
       delete_streams(@floats)
       delete_streams(@indices)
       resource_residency.clear
