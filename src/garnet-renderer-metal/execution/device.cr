@@ -77,10 +77,10 @@ module Garnet::Metal::Execution
     @queue : M::CommandQueue
     @draw2d_vertex : M::Function
     # One Metal function per 2D fragment stage, compiled on first use.
-    @fragments_2d = {} of Graphics::Draw2DFragment => M::Function
+    @fragments_2d = {} of Graphics::Draw2DStage => M::Function
     @present_vertex : M::Function?
     @present_fragment : M::Function?
-    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => M::RenderPipelineState
+    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DStage, Graphics::DirectBlend) => M::RenderPipelineState
     @presentation_pipelines = {} of M::PixelFormat => M::RenderPipelineState
     @compute_pipelines = {} of String => M::ComputePipelineState
     @nearest : M::SamplerState
@@ -426,7 +426,7 @@ module Garnet::Metal::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver,
-             fragment = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty, aux : Texture? = nil)
+             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty, aux : Texture? = nil)
       M.autoreleasepool do
         check
         encoder = @encoder || raise Graphics::Error.new("No active render pass")
@@ -564,7 +564,7 @@ module Garnet::Metal::Execution
       end
     end
 
-    private def pipeline_2d(format : Graphics::ColorFormat, fragment : Graphics::Draw2DFragment, mode : Graphics::DirectBlend) : M::RenderPipelineState
+    private def pipeline_2d(format : Graphics::ColorFormat, fragment : Graphics::Draw2DStage, mode : Graphics::DirectBlend) : M::RenderPipelineState
       @pipelines[{format, fragment, mode}]? || begin
         setup_2d_pipelines(format, fragment)
         @pipelines[{format, fragment, mode}]
@@ -572,10 +572,11 @@ module Garnet::Metal::Execution
     end
 
     # Builds *fragment*'s pipelines for *format*, one per blend mode.
-    private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment : Graphics::Draw2DFragment) : Nil
+    private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment : Graphics::Draw2DStage) : Nil
       descriptor = M::RenderPipelineDescriptor.new
       descriptor.vertex_function = @draw2d_vertex
-      descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(fragment.shader)
+      entry = fragment.is_a?(Graphics::Fragment2D) ? fragment : fragment.shader
+      descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(entry)
       descriptor.vertex_descriptor = vertex_descriptor_2d
       attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
       attachment.pixel_format = Device.color_pixel_format(format)
@@ -593,7 +594,7 @@ module Garnet::Metal::Execution
       end
     end
 
-    private def function_2d(entry : Graphics::Draw2DEntry) : M::Function
+    private def function_2d(entry : Graphics::Draw2DEntry | Graphics::Fragment2D) : M::Function
       M.autoreleasepool do
         @device.new_library(metal_source(entry)).new_function(entry.metal_function)
       end
