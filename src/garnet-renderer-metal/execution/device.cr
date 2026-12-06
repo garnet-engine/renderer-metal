@@ -455,6 +455,18 @@ module Garnet::Metal::Execution
       check
       encoder = @encoder || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Draw2DShaders::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Draw2DShaders::Draw2D::SIZE
+      check_2d_resources(positions, uvs, indices, texture, mask, vertex_tint, aux)
+      bind_2d_pipeline_and_geometry(encoder, fragment, blend, positions, uvs)
+      block = DRAW_BINDING_2D
+      encoder.vertex_bytes(uniforms, block)
+      encoder.fragment_bytes(uniforms, block)
+      bind_2d_params(encoder, params, default_params)
+      bind_2d_textures(encoder, texture, mask, vertex_tint, aux, sampler)
+      encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
+    end
+
+    private def check_2d_resources(positions : Buffer, uvs : Buffer, indices : Buffer, texture : Texture,
+                                   mask : Texture?, vertex_tint : Texture?, aux : Texture?) : Nil
       check_resource(positions)
       check_resource(uvs)
       check_resource(indices)
@@ -463,6 +475,10 @@ module Garnet::Metal::Execution
       check_resource(vertex_tint) if vertex_tint
       check_resource(aux) if aux
       raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
+    end
+
+    private def bind_2d_pipeline_and_geometry(encoder : M::RenderCommandEncoder, fragment : Graphics::Draw2DStage,
+                                              blend : Graphics::DirectBlend, positions : Buffer, uvs : Buffer) : Nil
       pipeline_key = {fragment, blend}
       unless pipeline_key == @bound_pipeline_2d
         encoder.set_render_pipeline_state(pipeline_2d(@active_format, fragment, blend))
@@ -476,20 +492,23 @@ module Garnet::Metal::Execution
         encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, VERTEX_BUFFER_BASE_2D + 1)
         @bound_uvs_2d = uvs
       end
-      block = DRAW_BINDING_2D
-      encoder.vertex_bytes(uniforms, block)
-      encoder.fragment_bytes(uniforms, block)
-      unless params.empty?
-        if default_params
-          unless @bound_default_params_2d
-            encoder.fragment_bytes(params, PARAMS_BINDING_2D)
-            @bound_default_params_2d = true
-          end
-        else
+    end
+
+    private def bind_2d_params(encoder : M::RenderCommandEncoder, params : Bytes, default_params : Bool) : Nil
+      return if params.empty?
+      if default_params
+        unless @bound_default_params_2d
           encoder.fragment_bytes(params, PARAMS_BINDING_2D)
-          @bound_default_params_2d = false
+          @bound_default_params_2d = true
         end
+      else
+        encoder.fragment_bytes(params, PARAMS_BINDING_2D)
+        @bound_default_params_2d = false
       end
+    end
+
+    private def bind_2d_textures(encoder : M::RenderCommandEncoder, texture : Texture, mask : Texture?,
+                                 vertex_tint : Texture?, aux : Texture?, sampler : Graphics::Sampler) : Nil
       tint_tex = vertex_tint || texture
       unless tint_tex.same?(@bound_tint_2d)
         encoder.set_vertex_texture_at_index(tint_tex.handle, TINT_BINDING_2D)
@@ -515,7 +534,6 @@ module Garnet::Metal::Execution
         encoder.set_fragment_sampler_state_at_index(filter, MASK_BINDING_2D)
         @bound_sampler_2d = sampler
       end
-      encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
     end
 
     private def reset_2d_bindings : Nil
