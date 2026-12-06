@@ -49,7 +49,8 @@ module Garnet::Metal::Execution
 
     # Vertex streams bind after the stage's own buffers (Draw3D at
     # `Mesh3D::BINDINGS["draw"]`, parameters at 9).
-    VERTEX_BUFFER_BASE_3D = 16_u64
+    VERTEX_BUFFER_BASE_3D   = 16_u64
+    INSTANCE_BUFFER_SLOT_3D = VERTEX_BUFFER_BASE_3D + 10_u64
     # Position, UV set 0, normal, joints, weights, colour, UV sets 1-3, and tangent (location 9).
     VERTEX_STRIDES_3D = {12_u64, 8_u64, 12_u64, 16_u64, 16_u64, 16_u64, 8_u64, 8_u64, 8_u64, 16_u64}
     VERTEX_FORMATS_3D = {M::VertexFormat::Float3, M::VertexFormat::Float2, M::VertexFormat::Float3,
@@ -223,7 +224,8 @@ module Garnet::Metal::Execution
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture,
                 lightmap : Tuple(Texture, Graphics::Sampler3D)?, uniforms : Tuple(M::Buffer, UInt64),
                 parameters : Tuple(M::Buffer, UInt64)?, flip_cull : Bool = false, overdraw : Bool = false,
-                *, morph_targets : Texture? = nil) : Nil
+                *, morph_targets : Texture? = nil,
+                instance_matrices : Tuple(M::Buffer, UInt64)? = nil) : Nil
       draw = batch.draw
       material = draw.material
       check_resource(shader)
@@ -237,9 +239,14 @@ module Garnet::Metal::Execution
       encoder.set_depth_stencil_state(overdraw ? overdraw_depth_state_3d : depth_state_3d(write: material.depth_write?))
       encoder.set_front_facing_winding(flip_cull ? M::Winding::Clockwise : M::Winding::CounterClockwise)
       encoder.set_cull_mode(material.double_sided? ? M::CullMode::None : M::CullMode::Back)
-      zeros = zero_vertices_3d(draw.mesh.vertex_count)
+      zeros = zero_vertices_3d({draw.mesh.vertex_count, batch.size * 4}.max)
       streams.each_with_index do |stream, location|
         encoder.set_vertex_buffer_offset_at_index(stream.try(&.handle) || zeros, 0_u64, VERTEX_BUFFER_BASE_3D + location)
+      end
+      if inst = instance_matrices
+        encoder.set_vertex_buffer_offset_at_index(inst[0], inst[1], INSTANCE_BUFFER_SLOT_3D)
+      else
+        encoder.set_vertex_buffer_offset_at_index(zeros, 0_u64, INSTANCE_BUFFER_SLOT_3D)
       end
       bindings = Graphics::Shaders::Mesh3D::BINDINGS
       buffer, offset = uniforms
@@ -284,7 +291,8 @@ module Garnet::Metal::Execution
     # `#draw_3d` and `#bind_frame_textures_3d` fill, which read white.
     RESERVED_TEXTURES_3D = Graphics::Shaders::Mesh3D::HLSL_REGISTERS.compact_map do |(name, kind, _, _)|
       next unless kind == :srv
-      next if {"base", "sceneDepthImage", "shadowImage", "specularImage", "probeVolumeImage", "clusterDataImage", "morphTargetsImage"}.includes?(name) ||
+      next if {"base", "sceneDepthImage", "shadowImage", "specularImage", "probeVolumeImage", "clusterDataImage",
+               "morphTargetsImage", "reflectionProbeImage", "clusterGridImage"}.includes?(name) ||
               PHYSICAL_MAPS_3D.includes?(name)
       Graphics::Shaders::Mesh3D::BINDINGS[name].to_u64
     end.uniq!.sort!
@@ -423,19 +431,26 @@ module Garnet::Metal::Execution
       buffer
     end
 
-    # Binds the shadow atlas, specular environment, SH9 probe volume, and
-    # Forward+ extra-light table shared by every draw of a pass.
+    # Binds the shadow atlas, specular environment, SH9 probe volume,
+    # Forward+ extra-light table, reflection probe, and cluster grid lookup
+    # shared by every draw of a pass.
     def bind_frame_textures_3d(encoder, shadow : Texture, specular : Texture,
-                               probe_volume : Texture? = nil, cluster_data : Texture? = nil) : Nil
+                               probe_volume : Texture? = nil, cluster_data : Texture? = nil,
+                               *, reflection_probe : Texture? = nil, cluster_grid : Texture? = nil) : Nil
       bindings = Graphics::Shaders::Mesh3D::BINDINGS
+      repeat_u = sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat))
       encoder.set_fragment_texture_at_index(shadow.handle, bindings["shadowImage"].to_u64)
       encoder.set_fragment_sampler_state_at_index(@nearest, bindings["shadowImage"].to_u64)
       encoder.set_fragment_texture_at_index(specular.handle, bindings["specularImage"].to_u64)
-      encoder.set_fragment_sampler_state_at_index(sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)), bindings["specularImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(repeat_u, bindings["specularImage"].to_u64)
       encoder.set_fragment_texture_at_index((probe_volume || shadow).handle, bindings["probeVolumeImage"].to_u64)
       encoder.set_fragment_sampler_state_at_index(@nearest, bindings["probeVolumeImage"].to_u64)
       encoder.set_fragment_texture_at_index((cluster_data || shadow).handle, bindings["clusterDataImage"].to_u64)
       encoder.set_fragment_sampler_state_at_index(@nearest, bindings["clusterDataImage"].to_u64)
+      encoder.set_fragment_texture_at_index((reflection_probe || specular).handle, bindings["reflectionProbeImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(repeat_u, bindings["reflectionProbeImage"].to_u64)
+      encoder.set_fragment_texture_at_index((cluster_grid || shadow).handle, bindings["clusterGridImage"].to_u64)
+      encoder.set_fragment_sampler_state_at_index(@nearest, bindings["clusterGridImage"].to_u64)
     end
 
     private def make_3d_shader(source : String, fragment : String, format : Graphics::ColorFormat, samples : Int32,
@@ -548,6 +563,17 @@ module Garnet::Metal::Execution
         layout.step_function = M::VertexStepFunction::PerVertex
         layout.step_rate = 1_u64
       end
+      # Per-instance model matrix columns (locations 10..13) packed in one 64-byte stride buffer.
+      4.times do |col|
+        attribute = descriptor.attributes.object_at_indexed_subscript((10 + col).to_u64)
+        attribute.format = M::VertexFormat::Float4
+        attribute.offset = (col * 16).to_u64
+        attribute.buffer_index = INSTANCE_BUFFER_SLOT_3D
+      end
+      inst_layout = descriptor.layouts.object_at_indexed_subscript(INSTANCE_BUFFER_SLOT_3D)
+      inst_layout.stride = 64_u64
+      inst_layout.step_function = M::VertexStepFunction::PerInstance
+      inst_layout.step_rate = 1_u64
       descriptor
     end
 
