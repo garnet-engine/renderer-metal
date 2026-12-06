@@ -90,6 +90,15 @@ module Garnet::Metal::Execution
     @encoder : M::RenderCommandEncoder?
     @active_output : Texture?
     @active_format = Graphics::ColorFormat::RGBA8
+    @bound_pipeline_2d : Tuple(Graphics::Draw2DStage, Graphics::DirectBlend)? = nil
+    @bound_positions_2d : Buffer? = nil
+    @bound_uvs_2d : Buffer? = nil
+    @bound_tex_2d : Texture? = nil
+    @bound_mask_2d : Texture? = nil
+    @bound_tint_2d : Texture? = nil
+    @bound_aux_2d : Texture? = nil
+    @bound_sampler_2d : Graphics::Sampler? = nil
+    @bound_default_params_2d = false
 
     def initialize
       @device = M::Device.default
@@ -415,9 +424,25 @@ module Garnet::Metal::Execution
         encoder.set_render_pipeline_state(pipeline_2d(format, Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver))
         encoder.set_cull_mode(M::CullMode::None)
         encoder.set_viewport(M::Viewport.new(width: width.to_f64, height: height.to_f64, zfar: 1_f64))
+        encoder.set_scissor_rect(M::ScissorRect.new(x: 0_u64, y: 0_u64, width: width.to_u64, height: height.to_u64))
+        encoder.set_vertex_sampler_state_at_index(@nearest, TINT_BINDING_2D)
+        encoder.set_fragment_sampler_state_at_index(@nearest, AUX_BINDING_2D)
         @command, @encoder, @active_output, @active_format = command, encoder, output, format
+        reset_2d_bindings
+        @bound_pipeline_2d = {Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver}
         output
       end
+    end
+
+    def set_scissor(left : Int32, top : Int32, right : Int32, bottom : Int32) : Nil
+      check
+      encoder = @encoder || raise Graphics::Error.new("No active render pass")
+      output = @active_output || raise Graphics::Error.new("No active render pass")
+      x0 = left.clamp(0, output.width)
+      y0 = top.clamp(0, output.height)
+      x1 = right.clamp(x0, output.width)
+      y1 = bottom.clamp(y0, output.height)
+      encoder.set_scissor_rect(M::ScissorRect.new(x: x0.to_u64, y: y0.to_u64, width: (x1 - x0).to_u64, height: (y1 - y0).to_u64))
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
@@ -426,38 +451,101 @@ module Garnet::Metal::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver,
-             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty, aux : Texture? = nil)
-      M.autoreleasepool do
-        check
-        encoder = @encoder || raise Graphics::Error.new("No active render pass")
-        raise ArgumentError.new("Expected a #{Draw2DShaders::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Draw2DShaders::Draw2D::SIZE
-        check_resource(positions)
-        check_resource(uvs)
-        check_resource(indices)
-        check_resource(texture)
-        check_resource(mask) if mask
-        check_resource(vertex_tint) if vertex_tint
-        check_resource(aux) if aux
-        raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
+             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty, aux : Texture? = nil, default_params : Bool = false)
+      check
+      encoder = @encoder || raise Graphics::Error.new("No active render pass")
+      raise ArgumentError.new("Expected a #{Draw2DShaders::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Draw2DShaders::Draw2D::SIZE
+      check_2d_resources(positions, uvs, indices, texture, mask, vertex_tint, aux)
+      bind_2d_pipeline_and_geometry(encoder, fragment, blend, positions, uvs)
+      block = DRAW_BINDING_2D
+      encoder.vertex_bytes(uniforms, block)
+      encoder.fragment_bytes(uniforms, block)
+      bind_2d_params(encoder, params, default_params)
+      bind_2d_textures(encoder, texture, mask, vertex_tint, aux, sampler)
+      encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
+    end
+
+    private def check_2d_resources(positions : Buffer, uvs : Buffer, indices : Buffer, texture : Texture,
+                                   mask : Texture?, vertex_tint : Texture?, aux : Texture?) : Nil
+      check_resource(positions)
+      check_resource(uvs)
+      check_resource(indices)
+      check_resource(texture)
+      check_resource(mask) if mask
+      check_resource(vertex_tint) if vertex_tint
+      check_resource(aux) if aux
+      raise ArgumentError.new("Cannot sample active render target") if @active_output.try(&.same?(texture))
+    end
+
+    private def bind_2d_pipeline_and_geometry(encoder : M::RenderCommandEncoder, fragment : Graphics::Draw2DStage,
+                                              blend : Graphics::DirectBlend, positions : Buffer, uvs : Buffer) : Nil
+      pipeline_key = {fragment, blend}
+      unless pipeline_key == @bound_pipeline_2d
         encoder.set_render_pipeline_state(pipeline_2d(@active_format, fragment, blend))
-        encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, VERTEX_BUFFER_BASE_2D)
-        encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, VERTEX_BUFFER_BASE_2D + 1)
-        block = DRAW_BINDING_2D
-        encoder.vertex_bytes(uniforms, block)
-        encoder.fragment_bytes(uniforms, block)
-        encoder.fragment_bytes(params, PARAMS_BINDING_2D) unless params.empty?
-        tint = TINT_BINDING_2D
-        encoder.set_vertex_texture_at_index((vertex_tint || texture).handle, tint)
-        encoder.set_vertex_sampler_state_at_index(@nearest, tint)
-        filter = sampler_2d(sampler)
-        encoder.set_fragment_texture_at_index(texture.handle, IMAGE_BINDING_2D)
-        encoder.set_fragment_sampler_state_at_index(filter, IMAGE_BINDING_2D)
-        encoder.set_fragment_texture_at_index((mask || texture).handle, MASK_BINDING_2D)
-        encoder.set_fragment_sampler_state_at_index(filter, MASK_BINDING_2D)
-        encoder.set_fragment_texture_at_index((aux || texture).handle, AUX_BINDING_2D)
-        encoder.set_fragment_sampler_state_at_index(@nearest, AUX_BINDING_2D)
-        encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
+        @bound_pipeline_2d = pipeline_key
       end
+      unless positions.same?(@bound_positions_2d)
+        encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, VERTEX_BUFFER_BASE_2D)
+        @bound_positions_2d = positions
+      end
+      unless uvs.same?(@bound_uvs_2d)
+        encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, VERTEX_BUFFER_BASE_2D + 1)
+        @bound_uvs_2d = uvs
+      end
+    end
+
+    private def bind_2d_params(encoder : M::RenderCommandEncoder, params : Bytes, default_params : Bool) : Nil
+      return if params.empty?
+      if default_params
+        unless @bound_default_params_2d
+          encoder.fragment_bytes(params, PARAMS_BINDING_2D)
+          @bound_default_params_2d = true
+        end
+      else
+        encoder.fragment_bytes(params, PARAMS_BINDING_2D)
+        @bound_default_params_2d = false
+      end
+    end
+
+    private def bind_2d_textures(encoder : M::RenderCommandEncoder, texture : Texture, mask : Texture?,
+                                 vertex_tint : Texture?, aux : Texture?, sampler : Graphics::Sampler) : Nil
+      tint_tex = vertex_tint || texture
+      unless tint_tex.same?(@bound_tint_2d)
+        encoder.set_vertex_texture_at_index(tint_tex.handle, TINT_BINDING_2D)
+        @bound_tint_2d = tint_tex
+      end
+      unless texture.same?(@bound_tex_2d)
+        encoder.set_fragment_texture_at_index(texture.handle, IMAGE_BINDING_2D)
+        @bound_tex_2d = texture
+      end
+      mask_tex = mask || texture
+      unless mask_tex.same?(@bound_mask_2d)
+        encoder.set_fragment_texture_at_index(mask_tex.handle, MASK_BINDING_2D)
+        @bound_mask_2d = mask_tex
+      end
+      aux_tex = aux || texture
+      unless aux_tex.same?(@bound_aux_2d)
+        encoder.set_fragment_texture_at_index(aux_tex.handle, AUX_BINDING_2D)
+        @bound_aux_2d = aux_tex
+      end
+      unless sampler == @bound_sampler_2d
+        filter = sampler_2d(sampler)
+        encoder.set_fragment_sampler_state_at_index(filter, IMAGE_BINDING_2D)
+        encoder.set_fragment_sampler_state_at_index(filter, MASK_BINDING_2D)
+        @bound_sampler_2d = sampler
+      end
+    end
+
+    private def reset_2d_bindings : Nil
+      @bound_pipeline_2d = nil
+      @bound_positions_2d = nil
+      @bound_uvs_2d = nil
+      @bound_tex_2d = nil
+      @bound_mask_2d = nil
+      @bound_tint_2d = nil
+      @bound_aux_2d = nil
+      @bound_sampler_2d = nil
+      @bound_default_params_2d = false
     end
 
     def end_render
@@ -481,6 +569,7 @@ module Garnet::Metal::Execution
         @encoder = nil
         @command = nil
         @active_output = nil
+        reset_2d_bindings
         drop_open_timing
       end
     end
@@ -573,24 +662,26 @@ module Garnet::Metal::Execution
 
     # Builds *fragment*'s pipelines for *format*, one per blend mode.
     private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment : Graphics::Draw2DStage) : Nil
-      descriptor = M::RenderPipelineDescriptor.new
-      descriptor.vertex_function = @draw2d_vertex
-      entry = fragment.is_a?(Graphics::Fragment2D) ? fragment : fragment.shader
-      descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(entry)
-      descriptor.vertex_descriptor = vertex_descriptor_2d
-      attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
-      attachment.pixel_format = Device.color_pixel_format(format)
-      attachment.blending_enabled = true
-      attachment.source_alpha_blend_factor = M::BlendFactor::One
-      Graphics::DirectBlend.each do |mode|
-        attachment.source_rgb_blend_factor = mode.multiply? ? M::BlendFactor::DestinationColor : M::BlendFactor::One
-        attachment.destination_rgb_blend_factor = case mode
-                                                  when .additive? then M::BlendFactor::One
-                                                  when .screen?   then M::BlendFactor::OneMinusSourceColor
-                                                  else                 M::BlendFactor::OneMinusSourceAlpha
-                                                  end
-        attachment.destination_alpha_blend_factor = mode.additive? ? M::BlendFactor::One : M::BlendFactor::OneMinusSourceAlpha
-        @pipelines[{format, fragment, mode}] = @device.new_render_pipeline(descriptor)
+      M.autoreleasepool do
+        descriptor = M::RenderPipelineDescriptor.new
+        descriptor.vertex_function = @draw2d_vertex
+        entry = fragment.is_a?(Graphics::Fragment2D) ? fragment : fragment.shader
+        descriptor.fragment_function = @fragments_2d[fragment] ||= function_2d(entry)
+        descriptor.vertex_descriptor = vertex_descriptor_2d
+        attachment = descriptor.color_attachments.object_at_indexed_subscript(0_u64)
+        attachment.pixel_format = Device.color_pixel_format(format)
+        attachment.blending_enabled = true
+        attachment.source_alpha_blend_factor = M::BlendFactor::One
+        Graphics::DirectBlend.each do |mode|
+          attachment.source_rgb_blend_factor = mode.multiply? ? M::BlendFactor::DestinationColor : M::BlendFactor::One
+          attachment.destination_rgb_blend_factor = case mode
+                                                    when .additive? then M::BlendFactor::One
+                                                    when .screen?   then M::BlendFactor::OneMinusSourceColor
+                                                    else                 M::BlendFactor::OneMinusSourceAlpha
+                                                    end
+          attachment.destination_alpha_blend_factor = mode.additive? ? M::BlendFactor::One : M::BlendFactor::OneMinusSourceAlpha
+          @pipelines[{format, fragment, mode}] = @device.new_render_pipeline(descriptor)
+        end
       end
     end
 
