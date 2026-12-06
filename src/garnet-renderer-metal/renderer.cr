@@ -280,6 +280,10 @@ module Garnet::Metal
       render_scope { frame_output(target) { |destination| render_into(draws, target, destination) } }
     end
 
+    private def supports_drawing_scissor? : Bool
+      true
+    end
+
     @prepared_2d = [] of Tuple(Graphics::Draw, Execution::Buffer, Execution::Buffer, Execution::Buffer, NativeTexture, NativeTexture?, NativeTexture?, NativeTexture?)
 
     private def render_into(draws : Enumerable(Graphics::Draw), target : Graphics::RenderTarget, destination : Graphics::Texture?) : Graphics::Texture
@@ -299,13 +303,25 @@ module Garnet::Metal
       begin
         handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle },
           format: target.format, name: @timed_pass || "2d")
-        prepared.each do |entry|
-          draw, positions, uvs, indices, native, mask_native, vertex_tint, aux_native = entry
-          material = draw.material
-          uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !vertex_tint.nil?)
-          @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
-            native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint.try(&.handle), draw.blend,
-            Graphics::Draw2DFragment.stage_for(material), params: @uniforms_2d.params, aux: aux_native.try(&.handle))
+        scissor = nil.as(Graphics::DrawingScissor?)
+        ::Metal.autoreleasepool do
+          prepared.each do |entry|
+            draw, positions, uvs, indices, native, mask_native, vertex_tint, aux_native = entry
+            if (clip = draw.drawing_scissor) != scissor
+              if clip
+                @device.set_scissor(clip.left, clip.top, clip.right, clip.bottom)
+              else
+                @device.set_scissor(0, 0, target.width, target.height)
+              end
+              scissor = clip
+            end
+            material = draw.material
+            uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !vertex_tint.nil?)
+            @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
+              native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint.try(&.handle), draw.blend,
+              Graphics::Draw2DFragment.stage_for(material), params: @uniforms_2d.params, aux: aux_native.try(&.handle),
+              default_params: @uniforms_2d.default_paint_params?)
+          end
         end
         @device.end_render
         if destination
