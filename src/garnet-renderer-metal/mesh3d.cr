@@ -11,6 +11,7 @@ module Garnet::Metal
       Array(Tuple(Execution::Texture, Graphics::Sampler3D)),
       Int32,
       Int32?,
+      Int32?,
       Execution::Texture?,
     )
     @uniforms_3d = Graphics::Mesh3DUniforms.new
@@ -45,7 +46,8 @@ module Garnet::Metal
         pass_name: @timed_pass || pass_name_3d(frame),
         previous_view_projection: frame.previous_view_projection,
         probe_volume: frame.probe_volume,
-        reflection_probe: frame.active_reflection_probe)
+        reflection_probe: frame.active_reflection_probe,
+        cluster_grid: frame.cluster_grid)
     end
 
     # The GPU timing name of *frame*'s own passes.
@@ -75,7 +77,8 @@ module Garnet::Metal
                   pass_name : String? = "scene",
                   previous_view_projection : Garnet::Math::Mat4? = nil,
                   probe_volume : Graphics::ProbeVolume3D? = nil,
-                  reflection_probe : Graphics::ReflectionProbe3D? = nil) : Graphics::Texture
+                  reflection_probe : Graphics::ReflectionProbe3D? = nil,
+                  cluster_grid : Graphics::ClusterGrid3D? = nil) : Graphics::Texture
       check
       debug_view = Graphics::DebugView3D::Lit unless output.color?
       unless Graphics::RenderTarget::MSAA_COUNTS.includes?(msaa)
@@ -93,7 +96,8 @@ module Garnet::Metal
           ssao = nil unless output.color?
           # Passes are encoded one after another, never nested, so they can
           # share the batches (done with once a pass is encoded).
-          batches = Graphics::DrawBatch3D.collect(resolve_draws_3d(draws), @batch_pool)
+          batches = Graphics::DrawBatch3D.collect(resolve_draws_3d(draws), @batch_pool,
+            max_instances: Graphics::DrawBatch3D::STORAGE_MAX_INSTANCES)
           needs_scene_depth = output.color? && batches.any?(&.draw.material.reads_scene_depth?)
           inv_vp = if needs_scene_depth
                      view_projection.inverse? || raise ArgumentError.new("Scene depth sampling needs an invertible camera")
@@ -102,10 +106,14 @@ module Garnet::Metal
                    end
           phases = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(batches) : {batches, [] of Graphics::DrawBatch3D}
           lighting = environment.uniforms(eye)
-          specular = prepare(reflection_probe.try(&.environment) || environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+          specular = prepare(environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+          refl_probe_tex = prepare(reflection_probe.try(&.environment) || Graphics::Drawing.white)
           shadow_texture = prepare(shadow_atlas.try(&.[0]) || shadow.try(&.[1]) || Graphics::Drawing.white)
           probe_texture = prepare(probe_volume.try(&.atlas_texture) || Graphics::Drawing.white)
           cluster_texture = prepare(environment.extra_lights_texture || Graphics::Drawing.white)
+          cluster_grid_tex = prepare(
+            (environment.extra_light_count > 0 && cluster_grid && cluster_grid.light_count > 0) ? cluster_grid.atlas_texture : Graphics::Drawing.white
+          )
           bound = shadow_atlas.try(&.[1]) || @empty_bound_shadow
           raise ArgumentError.new("Invalid bound shadow uniform extent") unless bound.size == Graphics::Environment3D::UNIFORM_MAX_LIGHTS * 24
           cascades = cascade_shadow || @empty_cascade_shadow
@@ -118,7 +126,8 @@ module Garnet::Metal
             shadow_view: shadow.try(&.[0].shader_transform) || Garnet::Math::Mat4.identity, shadow: shadow_params,
             clip_plane: clip_plane, inverse_view_projection: inv_vp, shadow_bottom_up: false, debug_view: debug_view,
             previous_view_projection: previous_view_projection, probe_volume: probe_volume,
-            extra_light_count: environment.extra_light_count, reflection_probe: reflection_probe)
+            extra_light_count: environment.extra_light_count, reflection_probe: reflection_probe,
+            cluster_grid: cluster_grid)
           staged = @uniform_bytes_3d
           staged.clear
           # Materials without physical maps (most) share one list of blanks.
@@ -150,12 +159,13 @@ module Garnet::Metal
               texture = prepare(material.texture || Graphics::Drawing.white)
               map_flags = StaticArray(Float32, 4).new { |index| material.physical_maps[index] ? 1_f32 : 0_f32 }
               no_outline = output.depth? || output.velocity? || output.normal_roughness?
+              use_instance_buffer = batch.size > Graphics::DrawBatch3D::MAX_INSTANCES
               block = uniforms.draw(batch, uvs: !mesh.uvs.nil?, uv_sets: mesh.uv_set_count, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
                 premultiplied: texture.info.alpha_mode.premultiplied?, base_bottom_up: false, map_flags: map_flags,
                 outline: StaticArray[no_outline ? 0_f32 : material.outline_pixels * outline_scale, 2_f32 / target.width,
                   2_f32 / target.height, material.outline_distance],
                 scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, -1_f32],
-                tangents: !mesh.tangents.nil?)
+                tangents: !mesh.tangents.nil?, instance_buffer: use_instance_buffer)
               offset = align_3d(staged)
               staged.write(block)
               parameter_offset = if output.color? && (material.program || material.vertex) && (values = material.parameters)
@@ -163,8 +173,13 @@ module Garnet::Metal
                                    values.with_bytes { |bytes| staged.write(bytes) }
                                    at
                                  end
+              instance_offset = if use_instance_buffer
+                                  at = align_3d(staged)
+                                  staged.write(batch.pack_instance_matrices)
+                                  at
+                                end
               morph_tex = mesh.morph_atlas_texture.try { |atlas| prepare(atlas).handle }
-              prepared << {batch, streams, upload(mesh.indices, @indices), texture, maps, offset, parameter_offset, morph_tex}
+              prepared << {batch, streams, upload(mesh.indices, @indices), texture, maps, offset, parameter_offset, instance_offset, morph_tex}
             end
           end
           uniform_buffer = @device.stage_uniforms_3d(staged.to_slice) unless prepared.empty?
@@ -190,8 +205,9 @@ module Garnet::Metal
               next
             end
             @device.bind_frame_textures_3d(encoder, shadow_texture.handle, specular.handle,
-              probe_texture.handle, cluster_texture.handle)
-            prepared.each_with_index do |(batch, streams, indices, texture, maps, offset, parameter_offset, morph_tex), i|
+              probe_texture.handle, cluster_texture.handle,
+              reflection_probe: refl_probe_tex.handle, cluster_grid: cluster_grid_tex.handle)
+            prepared.each_with_index do |(batch, streams, indices, texture, maps, offset, parameter_offset, instance_offset, morph_tex), i|
               next if (phase == 0) != (i < split)
               # Debug views shade every batch with the built-in program.
               program = output.color? && debug_view.lit? ? batch.draw.material.program : nil
@@ -201,7 +217,8 @@ module Garnet::Metal
                 prepare(Graphics::Drawing.white).handle,
                 batch.draw.material.lightmap.try { |lightmap| {prepare(lightmap.texture).handle, lightmap.sampler} },
                 {buffer, offset.to_u64}, parameter_offset.try { |start| {buffer, start.to_u64} }, flip_cull: flip_cull,
-                overdraw: debug_view.overdraw?, morph_targets: morph_tex)
+                overdraw: debug_view.overdraw?, morph_targets: morph_tex,
+                instance_matrices: instance_offset.try { |start| {buffer, start.to_u64} })
             end
           end
           prepared.clear
