@@ -460,6 +460,10 @@ module Garnet::Metal
       raise Graphics::IncompatibleDevice.new("No native texture import path for this source")
     end
 
+    private def prepare_source(source : Graphics::StorageImageSource, resource) : NativeTexture
+      NativeTexture.new(@device, prepare_storage_image(source.image), resource.info)
+    end
+
     # Allocates (once, cached like decoded textures) and refreshes the GPU
     # copy of a `Graphics::StreamingTexture`.
     private def prepare_source(source : Graphics::StreamingSource, resource) : NativeTexture

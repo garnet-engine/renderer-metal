@@ -263,8 +263,11 @@ module Garnet::Metal::Execution
       encoder.set_fragment_sampler_state_at_index(@nearest, bindings["sceneDepthImage"].to_u64)
       maps.each_with_index do |(map, settings), index|
         slot = bindings[PHYSICAL_MAPS_3D[index]].to_u64
+        samp = sampler_3d(settings.for_levels(map.levels))
+        encoder.set_vertex_texture_at_index(map.handle, slot)
+        encoder.set_vertex_sampler_state_at_index(samp, slot)
         encoder.set_fragment_texture_at_index(map.handle, slot)
-        encoder.set_fragment_sampler_state_at_index(sampler_3d(settings.for_levels(map.levels)), slot)
+        encoder.set_fragment_sampler_state_at_index(samp, slot)
       end
       # Textures this renderer does not fill yet read white, so a program
       # that declares them never samples an unbound slot.
