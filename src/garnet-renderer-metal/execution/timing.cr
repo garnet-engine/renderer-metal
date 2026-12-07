@@ -1,7 +1,9 @@
 module Garnet::Metal::Execution
   class Device
-    # Samples in the counter sample buffer: two per timed render pass.
-    TIMING_SAMPLES = 2048
+    # Samples in the counter sample buffer: four per timed render pass
+    # (start/end of vertex and start/end of fragment stages).
+    TIMING_SAMPLES   = 4096
+    SAMPLES_PER_PASS =    4
     # `MTLCounterDontSample`: leaves a stage boundary unsampled.
     DONT_SAMPLE = UInt64::MAX
     # `MTLCounterErrorValue`: a sample the GPU could not take.
@@ -32,8 +34,9 @@ module Garnet::Metal::Execution
     @timing_frame = 0_u64
     @resolved = [] of Graphics::GPUPassTiming
     @resolved_frame = 0_u64
-    # GPU ticks to nanoseconds, calibrated against the CPU clock.
+    # GPU ticks to nanoseconds, calibrated against the CPU monotonic clock.
     @calibration : Tuple(UInt64, UInt64)?
+    @calibration_ticks : Int64 = 0_i64
     @nanoseconds_per_tick = 1.0
 
     # Whether passes are being timed.
@@ -115,14 +118,23 @@ module Garnet::Metal::Execution
     private def resolve_command(entry : TimedCommand) : Nil
       last = nil.as(String?)
       entry.passes.each do |timed|
-        milliseconds = pass_milliseconds(entry.command, timed)
+        milliseconds, vertex_ms, fragment_ms, start_ns = pass_timings(entry.command, timed)
         if timed.name == last
           joined = @resolved.pop
           milliseconds += joined.milliseconds
+          vertex_ms = sum_optional(joined.vertex_milliseconds, vertex_ms)
+          fragment_ms = sum_optional(joined.fragment_milliseconds, fragment_ms)
+          start_ns = joined.start_ns || start_ns
         end
-        @resolved << Graphics::GPUPassTiming.new(timed.name, milliseconds)
+        @resolved << Graphics::GPUPassTiming.new(timed.name, milliseconds,
+          vertex_milliseconds: vertex_ms, fragment_milliseconds: fragment_ms, start_ns: start_ns)
         last = timed.name
       end
+    end
+
+    private def sum_optional(left : Float64?, right : Float64?) : Float64?
+      return left + right if left && right
+      left || right
     end
 
     private def publish_resolved : Nil
@@ -131,13 +143,24 @@ module Garnet::Metal::Execution
       @resolved = [] of Graphics::GPUPassTiming
     end
 
-    private def pass_milliseconds(command : M::CommandBuffer, timed : TimedPass) : Float64
+    private def pass_timings(command : M::CommandBuffer, timed : TimedPass) : Tuple(Float64, Float64?, Float64?, Int64?)
       if timed.sample < 0
-        return {command.gpu_end_time - command.gpu_start_time, 0.0}.max * 1000.0
+        gpu_start = command.gpu_start_time
+        total = {command.gpu_end_time - gpu_start, 0.0}.max * 1000.0
+        start_ns = gpu_start > 0.0 ? (gpu_start * 1_000_000_000.0).to_i64 : nil
+        return {total, nil, nil, start_ns}
       end
-      start, finish = read_samples(timed.sample)
-      return 0.0 if start == SAMPLE_ERROR || finish == SAMPLE_ERROR || start == 0 || finish <= start
-      (finish - start).to_f64 * @nanoseconds_per_tick / 1_000_000.0
+      vs, ve, fs, fe = read_samples(timed.sample)
+      return {0.0, nil, nil, nil} if vs == SAMPLE_ERROR || fe == SAMPLE_ERROR || vs == 0 || fe <= vs
+      scale = @nanoseconds_per_tick / 1_000_000.0
+      total = (fe - vs).to_f64 * scale
+      vertex = (ve != SAMPLE_ERROR && ve > vs) ? (ve - vs).to_f64 * scale : nil
+      fragment = (fs != SAMPLE_ERROR && fe > fs) ? (fe - fs).to_f64 * scale : nil
+      start_ns = if cal = @calibration
+                   gpu_delta = vs.to_i64 &- cal[1].to_i64
+                   @calibration_ticks + (gpu_delta.to_f64 * @nanoseconds_per_tick).to_i64
+                 end
+      {total, vertex, fragment, start_ns}
     end
 
     # Whether render passes are timed with counter samples at stage
@@ -163,18 +186,18 @@ module Garnet::Metal::Execution
       true
     end
 
-    # Points *pass*'s start-of-vertex and end-of-fragment samples at the next
-    # two free slots and returns the first.
+    # Points *pass*'s vertex and fragment stage boundaries at the next four
+    # free slots and returns the first.
     private def attach_samples(pass : M::RenderPassDescriptor) : Int32
       index = @sample_cursor
-      @sample_cursor = (@sample_cursor + 2) % TIMING_SAMPLES
+      @sample_cursor = (@sample_cursor + SAMPLES_PER_PASS) % TIMING_SAMPLES
       wait_for_sample(index)
       attachment = pass.sample_buffer_attachments.object_at_indexed_subscript(0_u64)
       attachment.sample_buffer = @sample_buffer
       attachment.start_of_vertex_sample_index = index.to_u64
-      attachment.end_of_vertex_sample_index = DONT_SAMPLE
-      attachment.start_of_fragment_sample_index = DONT_SAMPLE
-      attachment.end_of_fragment_sample_index = (index + 1).to_u64
+      attachment.end_of_vertex_sample_index = (index + 1).to_u64
+      attachment.start_of_fragment_sample_index = (index + 2).to_u64
+      attachment.end_of_fragment_sample_index = (index + 3).to_u64
       index
     end
 
@@ -187,14 +210,14 @@ module Garnet::Metal::Execution
       end
     end
 
-    private def read_samples(index : Int32) : Tuple(UInt64, UInt64)
-      buffer = @sample_buffer || return {SAMPLE_ERROR, SAMPLE_ERROR}
-      data = buffer.resolve_counter_range(::LibMetal::Range.new(location: index.to_u64, length: 2_u64)) ||
-             return {SAMPLE_ERROR, SAMPLE_ERROR}
-      return {SAMPLE_ERROR, SAMPLE_ERROR} if data.send("length", UInt64) < 16
+    private def read_samples(index : Int32) : Tuple(UInt64, UInt64, UInt64, UInt64)
+      buffer = @sample_buffer || return {SAMPLE_ERROR, SAMPLE_ERROR, SAMPLE_ERROR, SAMPLE_ERROR}
+      data = buffer.resolve_counter_range(::LibMetal::Range.new(location: index.to_u64, length: SAMPLES_PER_PASS.to_u64)) ||
+             return {SAMPLE_ERROR, SAMPLE_ERROR, SAMPLE_ERROR, SAMPLE_ERROR}
+      return {SAMPLE_ERROR, SAMPLE_ERROR, SAMPLE_ERROR, SAMPLE_ERROR} if data.send("length", UInt64) < (SAMPLES_PER_PASS * 8)
       values = data.send("bytes", Pointer(Void)).as(UInt64*)
       recalibrate
-      {values[0], values[1]}
+      {values[0], values[1], values[2], values[3]}
     end
 
     # Records a CPU/GPU timestamp pair; later pairs give the GPU tick length.
@@ -202,6 +225,7 @@ module Garnet::Metal::Execution
     private def calibrate : Nil
       cpu = 0_u64
       gpu = 0_u64
+      @calibration_ticks = Crystal::System::Time.ticks.to_i64!
       @device.sample_timestamps_gpu_timestamp(pointerof(cpu), pointerof(gpu))
       @calibration = {cpu, gpu}
       @nanoseconds_per_tick = 1.0

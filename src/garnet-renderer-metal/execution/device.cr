@@ -72,6 +72,12 @@ module Garnet::Metal::Execution
     end
 
     getter? closed = false
+
+    # Resident GPU memory currently allocated by this Metal device, in bytes.
+    def allocated_bytes : Int64
+      @closed ? 0_i64 : @device.current_allocated_size.to_i64
+    end
+
     @owner = Thread.current
     @device : M::Device
     @queue : M::CommandQueue

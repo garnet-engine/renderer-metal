@@ -170,6 +170,11 @@ module Garnet::Metal
     end
 
     @gpu_timings = Graphics::GPUTimings.new
+
+    def vram_bytes : Int64
+      @closed ? 0_i64 : @device.allocated_bytes
+    end
+
     # The GPU timing name for passes encoded in a `#timed_pass` block, which
     # overrides the name each pass would otherwise get.
     @timed_pass : String?
