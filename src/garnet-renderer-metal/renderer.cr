@@ -57,7 +57,9 @@ module Garnet::Metal
     # them to Metal on the renderer thread.
     property parallel_for : Proc(Int32, Proc(Int32, Nil), Nil)?
 
-    private TEXTURE_DECODE_BATCH_SIZE = 16
+    # Bound parallel texture decode batches so peak staging memory stays modest
+    # (4 × 2K RGBA8 = ~64 MB transient) while keeping worker threads saturated.
+    private TEXTURE_DECODE_BATCH_SIZE = 4
 
     # Metal shared buffers allocate at least one 16 KiB IOAccelerator page on
     # Apple Silicon; accounting for page granularity keeps the residency budget
@@ -582,6 +584,8 @@ module Garnet::Metal
         end
         offset += count
       end
+      # Reclaim transient decoded RGBA8 staging buffers after a large startup/scene burst.
+      GC.collect if uncached.size >= 8
     end
 
     private def collect_uncached_texture(
