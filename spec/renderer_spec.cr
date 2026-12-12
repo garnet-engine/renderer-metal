@@ -430,4 +430,35 @@ describe "Metal 3D multisampling" do
       renderer.close
     end
   end
+
+  it "aborts parallel 3D texture prewarm immediately when request_abort is called" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      batches = 0
+      renderer.parallel_for = ->(count : Int32, body : Proc(Int32, Nil)) do
+        batches += 1
+        renderer.request_abort
+        count.times { |idx| body.call(idx) }
+      end
+
+      matrix = Garnet::Math::Mat4
+      ortho = matrix.orthographic(4_f32, 2_f32, 0.1_f32, 10_f32)
+      draws = (0...8).map do |index|
+        pixels = Bytes.new(4 * 4 * 4, 255_u8)
+        tex = G::Texture.new(G::Image.new(4, 4, pixels))
+        G::Draw3D.new(G::Mesh3D::PLANE, matrix.identity.translate(index.to_f32 * 0.2_f32, 0_f32, -2_f32),
+          material: G::Material3D.new(texture: tex, unlit: true))
+      end
+      target = G::RenderTarget.new(32, 32)
+
+      expect_raises(Garnet::Metal::AbortedError) do
+        renderer.render_3d(draws, target, ortho)
+      end
+      renderer.aborted?.should be_true
+      # Only the first batch started before abort stopped the loop (not all 8 textures)
+      batches.should eq(1)
+    ensure
+      renderer.close
+    end
+  end
 end

@@ -1,4 +1,9 @@
 module Garnet::Metal
+  # Raised on the renderer thread when `#request_abort` cancels in-flight frame
+  # preparation (e.g. parallel texture decode during window shutdown).
+  class AbortedError < Exception
+  end
+
   class NativeTexture
     getter device : Execution::Device
     getter handle : Execution::Texture
@@ -96,9 +101,21 @@ module Garnet::Metal
     @storage_buffers = {} of UInt64 => Tuple(WeakRef(Graphics::StorageBuffer), Execution::Buffer)
     @storage_images = {} of UInt64 => Tuple(WeakRef(Graphics::StorageImage), Execution::Texture)
     @closed = false
+    @aborted = Atomic(Bool).new(false)
     @owner = Thread.current
     @frame_targets : Graphics::TransientTargets?
     @borrowing_targets = false
+
+    # Thread-safe shutdown signal: cancels any in-flight parallel texture
+    # prewarm or frame preparation on the renderer thread so exit doesn't stall.
+    def request_abort : Nil
+      @aborted.set(true, :release)
+    end
+
+    # Reports whether `#request_abort` has been called.
+    def aborted? : Bool
+      @aborted.get(:acquire)
+    end
 
     def features : Graphics::RendererFeatures
       Graphics::RendererFeatures.modern
@@ -519,9 +536,11 @@ module Garnet::Metal
     end
 
     private def prepare_source(source : Content::Source, resource) : NativeTexture
+      raise AbortedError.new if aborted?
       return prepare_levels(resource) if resource.layout
       decoder = resource.decoder || raise ArgumentError.new("Byte content requires an image decoder")
       image = source.open { |io| decoder.decode(io) }
+      raise AbortedError.new if aborted?
       info = Graphics::ImageInfo.new(image.width, image.height, image.row_stride, image.color_space, image.alpha_mode)
       raise Content::ChangedSource.new("Decoded image metadata changed") unless info == resource.info
       bytes = packed_rgba8(image)
@@ -545,9 +564,33 @@ module Garnet::Metal
     # renderer thread, preventing single-threaded PNG decode stalls on first
     # frame while keeping peak staging memory bounded.
     private def prewarm_textures_3d(phases : Tuple(Array(Graphics::DrawBatch3D), Array(Graphics::DrawBatch3D))) : Nil
+      check_not_aborted
       pf = @parallel_for
       return unless pf
 
+      uncached = collect_uncached_3d_textures(phases)
+      return if uncached.size < 2
+
+      offset = 0
+      while offset < uncached.size
+        check_not_aborted
+        count = {TEXTURE_DECODE_BATCH_SIZE, uncached.size - offset}.min
+        decoded = decode_texture_batch(pf, uncached, offset, count)
+        upload_decoded_texture_batch(uncached, offset, decoded)
+        offset += count
+      end
+      check_not_aborted
+      # Reclaim transient decoded RGBA8 staging buffers after a large startup/scene burst.
+      GC.collect if uncached.size >= 8
+    end
+
+    private def check_not_aborted : Nil
+      raise AbortedError.new if aborted?
+    end
+
+    private def collect_uncached_3d_textures(
+      phases : Tuple(Array(Graphics::DrawBatch3D), Array(Graphics::DrawBatch3D)),
+    ) : Array(Graphics::TextureResource)
       uncached = [] of Graphics::TextureResource
       seen = Set(UInt64).new
       {phases[0], phases[1]}.each do |phase_batches|
@@ -558,34 +601,44 @@ module Garnet::Metal
           collect_uncached_texture(mat.lightmap.try(&.texture), seen, uncached)
         end
       end
-      return if uncached.size < 2
+      uncached
+    end
 
-      offset = 0
-      while offset < uncached.size
-        count = {TEXTURE_DECODE_BATCH_SIZE, uncached.size - offset}.min
-        decoded = Array(Tuple(Graphics::ImageInfo, Bytes)?).new(count, nil)
-        base = offset
-        pf.call(count, ->(idx : Int32) do
+    private def decode_texture_batch(
+      pf : Proc(Int32, Proc(Int32, Nil), Nil),
+      uncached : Array(Graphics::TextureResource),
+      base : Int32,
+      count : Int32,
+    ) : Array(Tuple(Graphics::ImageInfo, Bytes)?)
+      decoded = Array(Tuple(Graphics::ImageInfo, Bytes)?).new(count, nil)
+      pf.call(count, ->(idx : Int32) do
+        unless aborted?
           res = uncached[base + idx]
           decoded[idx] = decode_texture_bytes(res)
-          nil
-        end)
-
-        count.times do |idx|
-          res = uncached[base + idx]
-          next unless result = decoded[idx]
-          info, bytes = result
-          key = Graphics.cache_key(res)
-          next if (existing = @textures[key]?) && existing.source.value.try(&.same?(res))
-          handle = @device.upload_texture(info.width, info.height, info.color_space.srgb?, bytes, res.mip_levels)
-          native = track(handle, info)
-          @textures[key] = TextureEntry.new(res, native)
-          cache_texture(res)
         end
-        offset += count
+        nil
+      end)
+      check_not_aborted
+      decoded
+    end
+
+    private def upload_decoded_texture_batch(
+      uncached : Array(Graphics::TextureResource),
+      base : Int32,
+      decoded : Array(Tuple(Graphics::ImageInfo, Bytes)?),
+    ) : Nil
+      decoded.each_with_index do |result, idx|
+        check_not_aborted
+        next unless result
+        res = uncached[base + idx]
+        info, bytes = result
+        key = Graphics.cache_key(res)
+        next if (existing = @textures[key]?) && existing.source.value.try(&.same?(res))
+        handle = @device.upload_texture(info.width, info.height, info.color_space.srgb?, bytes, res.mip_levels)
+        native = track(handle, info)
+        @textures[key] = TextureEntry.new(res, native)
+        cache_texture(res)
       end
-      # Reclaim transient decoded RGBA8 staging buffers after a large startup/scene burst.
-      GC.collect if uncached.size >= 8
     end
 
     private def collect_uncached_texture(
