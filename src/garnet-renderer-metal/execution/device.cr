@@ -394,7 +394,11 @@ module Garnet::Metal::Execution
         row = (width * 4 + 255) & ~255
         staging = @device.new_buffer((row * height).to_u64)
         begin
-          height.times { |y| staging.write(bytes[y * width * 4, width * 4], y * row) }
+          if row == width * 4
+            staging.write(bytes, 0)
+          else
+            height.times { |row_y| staging.write(bytes[row_y * width * 4, width * 4], row_y * row) }
+          end
           blit do |encoder|
             encoder.copy_from_buffer_source_offset_source_bytes_per_row_source_bytes_per_image_source_size_to_texture_destination_slice_destination_level_destination_origin(
               staging, 0_u64, row.to_u64, (row * height).to_u64, size(width, height), texture.handle, 0_u64, 0_u64, M::Origin.new(x: x.to_u64, y: y.to_u64))

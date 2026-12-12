@@ -379,4 +379,55 @@ describe "Metal 3D multisampling" do
       renderer.close
     end
   end
+
+  it "pre-decodes uncached 3D textures through parallel_for including padded row strides" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      batches = [] of Int32
+      renderer.parallel_for = ->(count : Int32, body : Proc(Int32, Nil)) do
+        batches << count
+        count.times { |idx| body.call(idx) }
+      end
+
+      # Build two distinct textures: one tightly packed (64x4) and one with padded row_stride (4x4, stride 24)
+      packed_pixels = Bytes.new(64 * 4 * 4)
+      (64 * 4).times do |i|
+        packed_pixels[i * 4] = 255_u8
+        packed_pixels[i * 4 + 3] = 255_u8
+      end
+      red_tex = G::Texture.new(G::Image.new(64, 4, packed_pixels), mipmaps: true)
+
+      padded_stride = 24
+      padded_pixels = Bytes.new(padded_stride * 4, 0_u8)
+      4.times do |y|
+        4.times do |x|
+          off = y * padded_stride + x * 4
+          padded_pixels[off + 1] = 255_u8
+          padded_pixels[off + 3] = 255_u8
+        end
+      end
+      green_tex = G::Texture.new(G::Image.new(4, 4, padded_pixels, row_stride: padded_stride))
+
+      matrix = Garnet::Math::Mat4
+      ortho = matrix.orthographic(4_f32, 2_f32, 0.1_f32, 10_f32)
+      left = G::Draw3D.new(G::Mesh3D::PLANE, matrix.identity.translate(-1_f32, 0_f32, -2_f32),
+        material: G::Material3D.new(texture: red_tex, unlit: true))
+      right = G::Draw3D.new(G::Mesh3D::PLANE, matrix.identity.translate(1_f32, 0_f32, -2_f32),
+        material: G::Material3D.new(texture: green_tex, unlit: true))
+      target = G::RenderTarget.new(64, 32)
+
+      img = renderer.readback(renderer.render_3d([left, right], target, ortho))
+      batches.should eq([2])
+      pixel(img, 16, 16)[0].should be > 200_u8
+      pixel(img, 16, 16)[1].should eq(0_u8)
+      pixel(img, 48, 16)[1].should be > 200_u8
+      pixel(img, 48, 16)[0].should eq(0_u8)
+
+      # Second frame finds both textures cached and skips parallel_for
+      renderer.render_3d([left, right], target, ortho)
+      batches.should eq([2])
+    ensure
+      renderer.close
+    end
+  end
 end

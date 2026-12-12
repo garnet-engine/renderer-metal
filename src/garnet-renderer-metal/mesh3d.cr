@@ -132,6 +132,7 @@ module Garnet::Metal
           staged.clear
           # Materials without physical maps (most) share one list of blanks.
           blank_maps = nil
+          prewarm_textures_3d(phases)
           prepared = @prepared_3d
           prepared.clear
           {phases[0], phases[1]}.each do |phase_batches|

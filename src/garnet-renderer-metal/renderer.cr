@@ -52,6 +52,13 @@ module Garnet::Metal
       nil
     end
 
+    # Optional worker-pool hook `(count, body)` used to decode batches of
+    # uncached 3D image textures in parallel on CPU workers before uploading
+    # them to Metal on the renderer thread.
+    property parallel_for : Proc(Int32, Proc(Int32, Nil), Nil)?
+
+    private TEXTURE_DECODE_BATCH_SIZE = 16
+
     # Metal shared buffers allocate at least one 16 KiB IOAccelerator page on
     # Apple Silicon; accounting for page granularity keeps the residency budget
     # aligned with real physical footprint.
@@ -515,13 +522,95 @@ module Garnet::Metal
       image = source.open { |io| decoder.decode(io) }
       info = Graphics::ImageInfo.new(image.width, image.height, image.row_stride, image.color_space, image.alpha_mode)
       raise Content::ChangedSource.new("Decoded image metadata changed") unless info == resource.info
-      payload = image.pixels.to_a
-      bytes = Bytes.new(image.width * image.height * 4)
-      image.height.times do |y|
-        (image.width * 4).times { |x| bytes[y * image.width * 4 + x] = payload[y * image.row_stride + x] }
-      end
+      bytes = packed_rgba8(image)
       handle = @device.upload_texture(image.width, image.height, image.color_space.srgb?, bytes, resource.mip_levels)
       track(handle, info)
+    end
+
+    private def packed_rgba8(image : Graphics::Image) : Bytes
+      raw = image.bytes
+      row_bytes = image.width * 4
+      return raw if image.row_stride == row_bytes
+      packed = Bytes.new(row_bytes * image.height)
+      image.height.times do |y|
+        packed[y * row_bytes, row_bytes].copy_from(raw[y * image.row_stride, row_bytes])
+      end
+      packed
+    end
+
+    # Decodes uncached 3D image textures in bounded parallel batches using
+    # `#parallel_for` (when wired) and uploads each batch to Metal on the
+    # renderer thread, preventing single-threaded PNG decode stalls on first
+    # frame while keeping peak staging memory bounded.
+    private def prewarm_textures_3d(phases : Tuple(Array(Graphics::DrawBatch3D), Array(Graphics::DrawBatch3D))) : Nil
+      pf = @parallel_for
+      return unless pf
+
+      uncached = [] of Graphics::TextureResource
+      seen = Set(UInt64).new
+      {phases[0], phases[1]}.each do |phase_batches|
+        phase_batches.each do |batch|
+          mat = batch.draw.material
+          collect_uncached_texture(mat.texture, seen, uncached)
+          mat.physical_maps.each { |map| collect_uncached_texture(map.try(&.texture), seen, uncached) }
+          collect_uncached_texture(mat.lightmap.try(&.texture), seen, uncached)
+        end
+      end
+      return if uncached.size < 2
+
+      offset = 0
+      while offset < uncached.size
+        count = {TEXTURE_DECODE_BATCH_SIZE, uncached.size - offset}.min
+        decoded = Array(Tuple(Graphics::ImageInfo, Bytes)?).new(count, nil)
+        base = offset
+        pf.call(count, ->(idx : Int32) do
+          res = uncached[base + idx]
+          decoded[idx] = decode_texture_bytes(res)
+          nil
+        end)
+
+        count.times do |idx|
+          res = uncached[base + idx]
+          next unless result = decoded[idx]
+          info, bytes = result
+          key = Graphics.cache_key(res)
+          next if (existing = @textures[key]?) && existing.source.value.try(&.same?(res))
+          handle = @device.upload_texture(info.width, info.height, info.color_space.srgb?, bytes, res.mip_levels)
+          native = track(handle, info)
+          @textures[key] = TextureEntry.new(res, native)
+          cache_texture(res)
+        end
+        offset += count
+      end
+    end
+
+    private def collect_uncached_texture(
+      texture : Graphics::Texture?,
+      seen : Set(UInt64),
+      out_list : Array(Graphics::TextureResource),
+    ) : Nil
+      return unless texture
+      res = texture.resource
+      return if res.layout || res.decoder.nil?
+      return unless res.source.is_a?(Content::Source)
+      key = Graphics.cache_key(res)
+      return unless seen.add?(key)
+      if (entry = @textures[key]?) && entry.source.value.try(&.same?(res))
+        return
+      end
+      out_list << res
+    end
+
+    private def decode_texture_bytes(res : Graphics::TextureResource) : Tuple(Graphics::ImageInfo, Bytes)?
+      source = res.source.as?(Content::Source) || return nil
+      decoder = res.decoder || return nil
+      image = source.open { |io| decoder.decode(io) }
+      info = Graphics::ImageInfo.new(image.width, image.height, image.row_stride, image.color_space, image.alpha_mode)
+      return nil unless info == res.info
+      {info, packed_rgba8(image)}
+    rescue
+      # Defer errors to the deterministic single-threaded `prepare` path.
+      nil
     end
 
     # Uploads a precomputed texture's stored levels (block-compressed or
