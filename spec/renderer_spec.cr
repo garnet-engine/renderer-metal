@@ -356,4 +356,27 @@ describe "Metal 3D multisampling" do
       renderer.close
     end
   end
+
+  it "accounts for 16 KiB Metal buffer pages and queues ephemeral 2D batch streams for release" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      mat = G::Material.new(G::TextureRegion.new(G::Drawing.white), tint: Garnet::Color::WHITE)
+      drawing = G::Drawing.record do |canvas|
+        4.times do |i|
+          canvas.save do
+            canvas.translate(i * 4_f32, 0_f32)
+            canvas.scale(3_f32, 3_f32)
+            canvas.draw_mesh(G::Drawing::QUAD, mat)
+          end
+        end
+      end
+      renderer.render(drawing, G::RenderTarget.new(32, 32), samples: 1)
+      # 3 ephemeral streams (positions, uvs, indices) from DrawBatcher2D are queued for release
+      # and accounted for at Metal's 16 KiB page granularity.
+      renderer.pending_releases.should eq(3)
+      renderer.cached_resource_bytes.should be >= 3_i64 * 16_384_i64
+    ensure
+      renderer.close
+    end
+  end
 end

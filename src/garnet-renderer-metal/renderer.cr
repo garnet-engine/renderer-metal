@@ -52,6 +52,16 @@ module Garnet::Metal
       nil
     end
 
+    # Metal shared buffers allocate at least one 16 KiB IOAccelerator page on
+    # Apple Silicon; accounting for page granularity keeps the residency budget
+    # aligned with real physical footprint.
+    private METAL_BUFFER_PAGE_BYTES = 16_384_i64
+
+    private def stream_gpu_bytes(logical_bytes : Int64) : Int64
+      return 0_i64 if logical_bytes <= 0
+      ((logical_bytes + METAL_BUFFER_PAGE_BYTES - 1_i64) // METAL_BUFFER_PAGE_BYTES) * METAL_BUFFER_PAGE_BYTES
+    end
+
     private class CacheEntry(T)
       getter source : WeakRef(T)
       getter handle : Execution::Buffer
