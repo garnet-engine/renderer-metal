@@ -659,11 +659,11 @@ module Garnet::Metal
     end
 
     private def decode_texture_bytes(res : Graphics::TextureResource) : Tuple(Graphics::ImageInfo, Bytes)?
-      source = res.source.as?(Content::Source) || return nil
-      decoder = res.decoder || return nil
+      source = res.source.as?(Content::Source) || return
+      decoder = res.decoder || return
       image = source.open { |io| decoder.decode(io) }
       info = Graphics::ImageInfo.new(image.width, image.height, image.row_stride, image.color_space, image.alpha_mode)
-      return nil unless info == res.info
+      return unless info == res.info
       {info, packed_rgba8(image)}
     rescue
       # Defer errors to the deterministic single-threaded `prepare` path.
