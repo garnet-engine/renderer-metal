@@ -55,6 +55,9 @@ module Garnet::Metal::Execution
         resolve_timings
       elsif @timing_active
         @timing_active = false
+        @timed.each do |entry|
+          entry.command.close unless @pending.any?(&.same?(entry.command)) || @presents.any?(&.same?(entry.command))
+        end
         @timed.clear
         @open_passes.clear
         @resolved.clear
@@ -97,6 +100,10 @@ module Garnet::Metal::Execution
       @open_passes.clear unless @open_passes.empty?
     end
 
+    private def timed_holding?(command : M::CommandBuffer) : Bool
+      !@timed.empty? && @timed.any?(&.command.same?(command))
+    end
+
     # Reads the timings of finished command buffers, publishing each frame
     # once all of its passes are back.
     private def resolve_timings : Nil
@@ -106,8 +113,12 @@ module Garnet::Metal::Execution
         @timed.shift
         publish_resolved if entry.frame != @resolved_frame
         @resolved_frame = entry.frame
-        next if status.error?
+        if status.error?
+          entry.command.close unless @pending.any?(&.same?(entry.command)) || @presents.any?(&.same?(entry.command))
+          next
+        end
         resolve_command(entry)
+        entry.command.close unless @pending.any?(&.same?(entry.command)) || @presents.any?(&.same?(entry.command))
       end
       frame_done = @resolved_frame < @timing_frame && @timed.first?.try(&.frame) != @resolved_frame
       publish_resolved if frame_done

@@ -39,6 +39,17 @@ module Garnet::Metal
     include Graphics::DrawingRenderer
     include Graphics::ResidentCache
 
+    # Stream pages are pooled outside the weak resource cache. Count each
+    # shared allocation once, including during its in-flight submissions.
+    def cached_resource_bytes : Int64
+      super + @device.transient_buffer_bytes
+    end
+
+    private def trim_resident_storage : Nil
+      super
+      @device.trim_transient_buffers(resident_cache_budget - resource_residency.bytes)
+    end
+
     private def maintain_render_storage : Nil
       trim_resident_storage
     end
@@ -308,6 +319,13 @@ module Garnet::Metal
       @device.update_texture(native.handle, upload.packed, x, y, width, height)
     end
 
+    # Native `id<MTLCommandQueue>` used by this renderer so window hosts can
+    # present rendered textures in strict FIFO GPU order on the same queue.
+    def command_queue_handle : Void*
+      check
+      @device.command_queue_handle
+    end
+
     # The host owns the drawable and supplies its framebuffer-only texture.
     def present(texture : Graphics::Texture, drawable : ::Metal::Drawable, destination : ::Metal::Texture) : Nil
       # Metal completes the submission before `present` returns, so explicit
@@ -325,29 +343,84 @@ module Garnet::Metal
       true
     end
 
-    @prepared_2d = [] of Tuple(Graphics::Draw, Execution::Buffer, Execution::Buffer, Execution::Buffer, NativeTexture, NativeTexture?, NativeTexture?, NativeTexture?)
+    @prepared_2d = [] of Tuple(Graphics::Draw, Execution::Buffer, UInt64, Execution::Buffer, UInt64, Execution::Buffer, UInt64, NativeTexture, NativeTexture?, NativeTexture?, NativeTexture?)
+
+    private def align16(value : Int32) : Int32
+      (value + 15) & ~15
+    end
+
+    private def copy_stream_into(stream : Graphics::Stream(T), ptr : UInt8*, offset : Int32) : Nil forall T
+      byte_size = stream.size * sizeof(T)
+      return if byte_size <= 0
+      dest = Slice.new(ptr + offset, byte_size)
+      if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian
+        stream.source.open do |io|
+          io.read_fully(dest)
+          raise IO::Error.new("Excess scalar stream content") unless io.read_byte.nil?
+        end
+      else
+        staging = IO::Memory.new(byte_size)
+        stream.each { |value| staging.write_bytes(value, IO::ByteFormat::SystemEndian) }
+        dest.copy_from(staging.to_slice)
+      end
+    end
 
     private def render_into(draws : Enumerable(Graphics::Draw), target : Graphics::RenderTarget, destination : Graphics::Texture?) : Graphics::Texture
       check
       # Finish source reads and uploads before starting the render pass. Retain
       # native wrappers until encoding completes, even for temporary draw input.
+      transient_bytes = 0
+      draws.each do |draw|
+        next unless draw.transient?
+        transient_bytes += align16(draw.mesh.positions.size * sizeof(Float32))
+        transient_bytes += align16(draw.mesh.uvs.size * sizeof(Float32))
+        transient_bytes += align16(draw.mesh.indices.size * sizeof(UInt32))
+      end
+
+      tbuf : Execution::Buffer? = nil
+      tptr = Pointer(UInt8).null
+      tcursor = 0
+      if transient_bytes > 0
+        tb = @device.acquire_transient_buffer(transient_bytes)
+        tptr = tb.handle.contents.as(UInt8*)
+        raise "Transient buffer is not CPU accessible" if tptr.null?
+        tbuf = tb
+      end
+
       prepared = @prepared_2d
       prepared.clear
-      draws.each do |draw|
-        prepared << {draw, upload(draw.mesh.positions, @floats), upload(draw.mesh.uvs, @floats),
-                     upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture),
-                     draw.material.secondary_texture.try { |texture| prepare(texture) },
-                     draw.mesh.vertex_tint.try { |tint| prepare(tint.texture) },
-                     draw.material.aux_texture.try { |texture| prepare(texture) }}
-      end
       handle = nil.as(Execution::Texture?)
       begin
+        draws.each do |draw|
+          if draw.transient? && (tb = tbuf)
+            pos_off = tcursor
+            copy_stream_into(draw.mesh.positions, tptr, pos_off)
+            tcursor += align16(draw.mesh.positions.size * sizeof(Float32))
+            uv_off = tcursor
+            copy_stream_into(draw.mesh.uvs, tptr, uv_off)
+            tcursor += align16(draw.mesh.uvs.size * sizeof(Float32))
+            idx_off = tcursor
+            copy_stream_into(draw.mesh.indices, tptr, idx_off)
+            tcursor += align16(draw.mesh.indices.size * sizeof(UInt32))
+            prepared << {draw, tb, pos_off.to_u64, tb, uv_off.to_u64, tb, idx_off.to_u64,
+                         prepare(draw.material.region.texture),
+                         draw.material.secondary_texture.try { |texture| prepare(texture) },
+                         draw.mesh.vertex_tint.try { |tint| prepare(tint.texture) },
+                         draw.material.aux_texture.try { |texture| prepare(texture) }}
+          else
+            prepared << {draw, upload(draw.mesh.positions, @floats), 0_u64, upload(draw.mesh.uvs, @floats), 0_u64,
+                         upload(draw.mesh.indices, @indices), 0_u64, prepare(draw.material.region.texture),
+                         draw.material.secondary_texture.try { |texture| prepare(texture) },
+                         draw.mesh.vertex_tint.try { |tint| prepare(tint.texture) },
+                         draw.material.aux_texture.try { |texture| prepare(texture) }}
+          end
+        end
         handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle },
           format: target.format, name: @timed_pass || "2d")
         scissor = nil.as(Graphics::DrawingScissor?)
         ::Metal.autoreleasepool do
           prepared.each do |entry|
-            draw, positions, uvs, indices, native, mask_native, vertex_tint, aux_native = entry
+            draw, positions, pos_off, uvs, uv_off, indices, idx_off, native, mask_native, vertex_tint, aux_native = entry
             if (clip = draw.drawing_scissor) != scissor
               if clip
                 @device.set_scissor(clip.left, clip.top, clip.right, clip.bottom)
@@ -361,7 +434,9 @@ module Garnet::Metal
             @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
               native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint.try(&.handle), draw.blend,
               Graphics::Draw2DFragment.stage_for(material), params: @uniforms_2d.params, aux: aux_native.try(&.handle),
-              default_params: @uniforms_2d.default_paint_params?)
+              default_params: @uniforms_2d.default_paint_params?,
+              stable_params: @uniforms_2d.stable_paint_params?,
+              positions_offset: pos_off, uvs_offset: uv_off, indices_offset: idx_off)
           end
         end
         @device.end_render
@@ -391,6 +466,7 @@ module Garnet::Metal
 
     def collect
       check
+      @device.settle_completed
       @textures.reject! do |key, entry|
         dead = entry.source.value.nil?
         if dead
