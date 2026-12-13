@@ -133,48 +133,49 @@ module Garnet::Metal::Execution
             if phase == 2 && scene_depth
               blit_enc = command.blit_encoder
               blit_enc.copy_from_texture_to_texture(depth_texture.handle, scene_depth_texture.handle)
-              blit_enc.end_encoding
+              finish_encoder(blit_enc)
             end
-            pass = M::RenderPassDescriptor.new
-            color = pass.color_attachments.object_at_indexed_subscript(0_u64)
-            if phase == 3
-              color.texture = ao_texture.not_nil!.handle
-              color.load_action = M::LoadAction::DontCare
-              color.store_action = M::StoreAction::Store
-            else
-              color.texture = output.handle
-              color.load_action = phase == 0 ? M::LoadAction::Clear : M::LoadAction::Load
-              color.store_action = M::StoreAction::Store
-              if multisampled = msaa_color
-                color.texture = multisampled.handle
-                color.resolve_texture = output.handle
-                color.store_action = phase == phases.last ? M::StoreAction::MultisampleResolve : M::StoreAction::Store
-              end
-              color.clear_color = M::ClearColor.new(red: (clear.red * clear.alpha).to_f64,
-                green: (clear.green * clear.alpha).to_f64, blue: (clear.blue * clear.alpha).to_f64, alpha: clear.alpha.to_f64)
-            end
-            if phase == 0 || phase == 2
-              depth = pass.depth_attachment
-              depth.texture = depth_texture.handle
-              depth.load_action = phase == 0 ? M::LoadAction::Clear : M::LoadAction::Load
-              depth.store_action = depth_read && phase == 0 ? M::StoreAction::Store : M::StoreAction::DontCare
-              depth.clear_depth = 1.0
-              if multisampled = msaa_depth
-                depth.texture = multisampled.handle
-                if depth_read && phase == 0
-                  depth.store_action = M::StoreAction::StoreAndMultisampleResolve
-                  depth.resolve_texture = depth_texture.handle
-                  depth.depth_resolve_filter = M::MultisampleDepthResolveFilter::Sample0
+            command, encoder = with_render_pass do |pass, color|
+              if phase == 3
+                color.texture = ao_texture.not_nil!.handle
+                color.load_action = M::LoadAction::DontCare
+                color.store_action = M::StoreAction::Store
+              else
+                color.texture = output.handle
+                color.load_action = phase == 0 ? M::LoadAction::Clear : M::LoadAction::Load
+                color.store_action = M::StoreAction::Store
+                if multisampled = msaa_color
+                  color.texture = multisampled.handle
+                  color.resolve_texture = output.handle
+                  color.store_action = phase == phases.last ? M::StoreAction::MultisampleResolve : M::StoreAction::Store
                 end
+                color.clear_color = M::ClearColor.new(red: (clear.red * clear.alpha).to_f64,
+                  green: (clear.green * clear.alpha).to_f64, blue: (clear.blue * clear.alpha).to_f64, alpha: clear.alpha.to_f64)
               end
+              if phase == 0 || phase == 2
+                depth = pass.depth_attachment
+                depth.texture = depth_texture.handle
+                depth.load_action = phase == 0 ? M::LoadAction::Clear : M::LoadAction::Load
+                depth.store_action = depth_read && phase == 0 ? M::StoreAction::Store : M::StoreAction::DontCare
+                depth.clear_depth = 1.0
+                if multisampled = msaa_depth
+                  depth.texture = multisampled.handle
+                  if depth_read && phase == 0
+                    depth.store_action = M::StoreAction::StoreAndMultisampleResolve
+                    depth.resolve_texture = depth_texture.handle
+                    depth.depth_resolve_filter = M::MultisampleDepthResolveFilter::Sample0
+                  end
+                end
+                depth.close
+              end
+              timed_encoder(command, pass, phase_name_3d(phase, name))
             end
-            command, encoder = timed_encoder(command, pass, phase_name_3d(phase, name))
             begin
               encoder.send("setTriangleFillMode:", Nil, M::TriangleFillMode::Lines.value) if wireframe && (phase == 0 || phase == 2)
               yield encoder, phase
               yield encoder, 4 if phase == 1 && merge_overlays
             ensure
-              encoder.end_encoding
+              finish_encoder(encoder)
             end
           end
           if (slot = @active_uniform_slot_3d) && slot < @uniform_ring_3d.size
@@ -408,7 +409,7 @@ module Garnet::Metal::Execution
       @uniform_cursor_3d = (@uniform_cursor_3d + 1) & 3
       buffer = if slot < @uniform_ring_3d.size
                  old, capacity, last = @uniform_ring_3d[slot]
-                 if last
+                 if last && !last.closed?
                    status = last.status
                    last.wait_until_completed unless status.completed? || status.error?
                  end

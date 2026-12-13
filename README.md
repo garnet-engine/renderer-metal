@@ -30,6 +30,13 @@ Texture descriptor and mesh-stream caches use weak source references guarded aga
 
 Render and presentation command buffers commit asynchronously and throttle to two presents in flight; explicit `readback` calls wait for completion before returning pixels. The offscreen renderer is owner-thread confined. The optional AppKit host requires the main thread.
 
+Render passes release their descriptor, attachment references and finished
+encoders immediately. Once a command buffer completes, the device reads
+its timestamps and releases its native handle. Streaming through many
+cells therefore does not rely on a garbage collection to drop references
+to previous frame targets. Caller-owned texture handles keep their normal
+lifetimes.
+
 ## Depth-tested 3D
 
 `Renderer#render_3d` accepts indexed XYZ meshes (`Graphics::Mesh3D`), affine

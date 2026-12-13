@@ -224,7 +224,7 @@ module Garnet::Metal::Execution
             M::Size.new(width: wg[0].to_u64, height: wg[1].to_u64, depth: wg[2].to_u64)
           )
         ensure
-          encoder.end_encoding
+          finish_encoder(encoder)
         end
         complete(command)
         temp_buffers.each(&.close)
@@ -412,6 +412,27 @@ module Garnet::Metal::Execution
       end
     end
 
+    # The Metal bindings retain every native wrapper, including the
+    # attachment array and its entries. Drop those references as soon
+    # as the encoder has copied the descriptor. A single HDR attachment
+    # can outweigh a whole GC cycle of ordinary Crystal allocations.
+    private def with_render_pass(&)
+      pass = M::RenderPassDescriptor.new
+      colors = pass.color_attachments
+      color = colors.object_at_indexed_subscript(0_u64)
+      yield pass, color
+    ensure
+      color.try(&.close)
+      colors.try(&.close)
+      pass.try(&.close)
+    end
+
+    private def finish_encoder(encoder)
+      encoder.end_encoding
+    ensure
+      encoder.close
+    end
+
     # Starts a 2D render pass, timed as *name* while `#timing?`.
     def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8,
                      name : String? = "2d") : Texture
@@ -424,13 +445,13 @@ module Garnet::Metal::Execution
           raise ArgumentError.new("Render destination extent mismatch") unless destination.width == width && destination.height == height
         end
         output = destination || make_texture(width, height, false, true, color_format: format)
-        pass = M::RenderPassDescriptor.new
-        attachment = pass.color_attachments.object_at_indexed_subscript(0_u64)
-        attachment.texture = output.handle
-        attachment.load_action = M::LoadAction::Clear
-        attachment.store_action = M::StoreAction::Store
-        attachment.clear_color = M::ClearColor.new
-        command, encoder = timed_encoder(@queue.command_buffer.not_nil!, pass, name)
+        command, encoder = with_render_pass do |pass, attachment|
+          attachment.texture = output.handle
+          attachment.load_action = M::LoadAction::Clear
+          attachment.store_action = M::StoreAction::Store
+          attachment.clear_color = M::ClearColor.new
+          timed_encoder(@queue.command_buffer.not_nil!, pass, name)
+        end
         encoder.set_render_pipeline_state(pipeline_2d(format, Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver))
         encoder.set_cull_mode(M::CullMode::None)
         encoder.set_viewport(M::Viewport.new(width: width.to_f64, height: height.to_f64, zfar: 1_f64))
@@ -563,9 +584,11 @@ module Garnet::Metal::Execution
         begin
           check
           encoder = @encoder || raise Graphics::Error.new("No active render pass")
-          encoder.end_encoding
           @encoder = nil
-          complete(@command.not_nil!)
+          finish_encoder(encoder)
+          command = @command.not_nil!
+          @command = nil
+          complete(command)
         ensure
           abort_render
         end
@@ -575,7 +598,8 @@ module Garnet::Metal::Execution
     def abort_render
       M.autoreleasepool do
         check
-        @encoder.try(&.end_encoding)
+        @encoder.try { |encoder| finish_encoder(encoder) }
+        @command.try(&.close)
         @encoder = nil
         @command = nil
         @active_output = nil
@@ -618,18 +642,18 @@ module Garnet::Metal::Execution
           raise Graphics::IncompatibleDevice.new("Drawable belongs to another Metal device")
         end
         pipeline = presentation_pipeline(destination.pixel_format)
-        pass = M::RenderPassDescriptor.new
-        attachment = pass.color_attachments.object_at_indexed_subscript(0_u64)
-        attachment.texture = destination
-        attachment.load_action = M::LoadAction::DontCare
-        attachment.store_action = M::StoreAction::Store
         command = @queue.command_buffer.not_nil!
-        encoder = command.render_command_encoder_with_descriptor(pass).not_nil!
+        encoder = with_render_pass do |pass, attachment|
+          attachment.texture = destination
+          attachment.load_action = M::LoadAction::DontCare
+          attachment.store_action = M::StoreAction::Store
+          command.render_command_encoder_with_descriptor(pass).not_nil!
+        end
         encoder.set_render_pipeline_state(pipeline)
         encoder.set_fragment_texture_at_index(texture.handle, IMAGE_BINDING_2D)
         encoder.set_fragment_sampler_state_at_index(@linear, IMAGE_BINDING_2D)
         encoder.draw_primitives_vertex_start_vertex_count(M::PrimitiveType::Triangle, 0_u64, 3_u64)
-        encoder.end_encoding
+        finish_encoder(encoder)
         command.present_drawable(drawable)
         complete(command)
         throttle(command)
@@ -642,6 +666,7 @@ module Garnet::Metal::Execution
         check
         abort_render
         @pending.last?.try(&.wait_until_completed)
+        @pending.each(&.close)
         @pending.clear
         @presents.clear
         close_timing
@@ -762,8 +787,11 @@ module Garnet::Metal::Execution
     private def blit(wait = false, &)
       command = @queue.command_buffer.not_nil!
       encoder = command.blit_encoder
-      yield encoder
-      encoder.end_encoding
+      begin
+        yield encoder
+      ensure
+        finish_encoder(encoder)
+      end
       complete(command, wait)
     end
 
@@ -795,8 +823,15 @@ module Garnet::Metal::Execution
         status = command.status
         break unless status.completed? || status.error?
         @pending.shift
-        raise Graphics::BackendError.new("Metal submission failed") if status.error?
-        @gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
+        begin
+          # A command buffer owns its bound resources. Resolve timestamps
+          # while it is valid, then release it without waiting for the GC.
+          resolve_timings unless @timed.empty?
+          raise Graphics::BackendError.new("Metal submission failed") if status.error?
+          @gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
+        ensure
+          command.close
+        end
       end
       resolve_timings unless @timed.empty?
     end
@@ -805,7 +840,8 @@ module Garnet::Metal::Execution
     private def throttle(command, frames = 2) : Nil
       @presents << command
       while @presents.size > frames
-        @presents.shift.wait_until_completed
+        previous = @presents.shift
+        previous.wait_until_completed unless previous.closed?
       end
     end
 
