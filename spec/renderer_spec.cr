@@ -39,6 +39,29 @@ describe Garnet::Metal::Renderer do
     end
   end
 
+  it "reuses transient buffers across submissions and preserves the draw offsets" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      target = G::RenderTarget.new(4, 4)
+      stream = G::StreamingTexture.new(1, 1, color_space: G::ColorSpace::Linear)
+      material = G::Material.new(stream.region)
+      mesh = Garnet::Graphics::Testing.quad
+      draws = [G::Draw.new(mesh, material, transient: true), G::Draw.new(mesh, material, transient: true)]
+      6.times do |i|
+        color = Bytes[i.to_u8 * 30_u8, 64, 128, 255]
+        stream.update(color)
+        output = renderer.render(draws, target)
+        pixel(renderer.readback(output), 2, 2).should eq(color.to_a)
+        renderer.collect
+        renderer.cached_resource_bytes.should be >= 262_144_i64
+      end
+      renderer.resident_cache_budget = 0_i64
+      renderer.cached_resource_bytes.should eq(0_i64)
+    ensure
+      renderer.close
+    end
+  end
+
   it "uploads a StreamingTexture's latest published pixels once per revision" do
     renderer = Garnet::Metal::Renderer.new
     begin
@@ -371,8 +394,7 @@ describe "Metal 3D multisampling" do
         end
       end
       renderer.render(drawing, G::RenderTarget.new(32, 32), samples: 1)
-      # 3 ephemeral streams (positions, uvs, indices) from DrawBatcher2D are queued for release
-      # and accounted for at Metal's 16 KiB page granularity.
+      # Three ephemeral CPU streams share the page-aligned Metal upload pool.
       renderer.pending_releases.should eq(3)
       renderer.cached_resource_bytes.should be >= 3_i64 * 16_384_i64
     ensure

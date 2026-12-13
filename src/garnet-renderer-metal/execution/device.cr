@@ -98,13 +98,19 @@ module Garnet::Metal::Execution
     @active_format = Graphics::ColorFormat::RGBA8
     @bound_pipeline_2d : Tuple(Graphics::Draw2DStage, Graphics::DirectBlend)? = nil
     @bound_positions_2d : Buffer? = nil
+    @bound_positions_offset_2d : UInt64 = 0_u64
     @bound_uvs_2d : Buffer? = nil
+    @bound_uvs_offset_2d : UInt64 = 0_u64
     @bound_tex_2d : Texture? = nil
     @bound_mask_2d : Texture? = nil
     @bound_tint_2d : Texture? = nil
     @bound_aux_2d : Texture? = nil
     @bound_sampler_2d : Graphics::Sampler? = nil
-    @bound_default_params_2d = false
+    @bound_params_2d_ptr : Pointer(UInt8)? = nil
+    @bound_params_2d_size = 0
+    @transient_pool = [] of Tuple(M::CommandBuffer?, Buffer)
+    @active_transient_buffer : Buffer? = nil
+    getter transient_buffer_bytes = 0_i64
 
     def initialize
       @device = M::Device.default
@@ -433,6 +439,52 @@ module Garnet::Metal::Execution
       encoder.close
     end
 
+    # Acquires a reusable shared GPU buffer of at least *bytes_needed* bytes for
+    # ephemeral per-frame geometry (such as `DrawBatcher2D` merged runs), avoiding
+    # per-frame `MTLBuffer` allocations and residency WeakRef churn.
+    def acquire_transient_buffer(bytes_needed : Int32) : Buffer
+      M.autoreleasepool do
+        check
+        raise ArgumentError.new("Invalid transient buffer extent") if bytes_needed <= 0 || bytes_needed.to_u64 > @device.max_buffer_length
+        settle
+        idle_idx = @transient_pool.index { |entry| entry[0].nil? }
+        if idle_idx
+          _, existing = @transient_pool.delete_at(idle_idx)
+          if existing.handle.length >= bytes_needed.to_u64
+            @active_transient_buffer = existing
+            return existing
+          end
+          discard_transient(existing)
+        end
+        # Round up to 64 KiB (minimum 256 KiB) so occasional growth stays stable.
+        alloc_size = {bytes_needed, 262_144}.max
+        alloc_size = (alloc_size + 65_535) & ~65_535
+        buf = Buffer.new(self, @device.new_buffer(alloc_size.to_u64))
+        @transient_buffer_bytes += buf.handle.length.to_i64
+        @active_transient_buffer = buf
+        buf
+      end
+    end
+
+    private def discard_transient(buffer : Buffer) : Nil
+      @transient_buffer_bytes -= buffer.handle.length.to_i64
+      buffer.close
+    end
+
+    def trim_transient_buffers(budget : Int64) : Nil
+      return if @transient_buffer_bytes <= budget
+      @transient_pool.reject! do |command, buffer|
+        next false if command || @transient_buffer_bytes <= budget
+        discard_transient(buffer)
+        true
+      end
+    end
+
+    def settle_completed : Nil
+      check
+      settle
+    end
+
     # Starts a 2D render pass, timed as *name* while `#timing?`.
     def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8,
                      name : String? = "2d") : Texture
@@ -482,18 +534,19 @@ module Garnet::Metal::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, vertex_tint : Texture? = nil, blend = Graphics::DirectBlend::SourceOver,
-             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty, aux : Texture? = nil, default_params : Bool = false)
+             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, *, params : Bytes = Bytes.empty, aux : Texture? = nil, default_params : Bool = false, stable_params : Bool = default_params,
+             positions_offset : UInt64 = 0_u64, uvs_offset : UInt64 = 0_u64, indices_offset : UInt64 = 0_u64)
       check
       encoder = @encoder || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Draw2DShaders::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Draw2DShaders::Draw2D::SIZE
       check_2d_resources(positions, uvs, indices, texture, mask, vertex_tint, aux)
-      bind_2d_pipeline_and_geometry(encoder, fragment, blend, positions, uvs)
+      bind_2d_pipeline_and_geometry(encoder, fragment, blend, positions, positions_offset, uvs, uvs_offset)
       block = DRAW_BINDING_2D
       encoder.vertex_bytes(uniforms, block)
       encoder.fragment_bytes(uniforms, block)
-      bind_2d_params(encoder, params, default_params)
+      bind_2d_params(encoder, params, stable_params)
       bind_2d_textures(encoder, texture, mask, vertex_tint, aux, sampler)
-      encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, 0_u64)
+      encoder.draw_indexed_primitives_index_count_index_type_index_buffer_index_buffer_offset(M::PrimitiveType::Triangle, count.to_u64, M::IndexType::UInt32, indices.handle, indices_offset)
     end
 
     private def check_2d_resources(positions : Buffer, uvs : Buffer, indices : Buffer, texture : Texture,
@@ -509,32 +562,39 @@ module Garnet::Metal::Execution
     end
 
     private def bind_2d_pipeline_and_geometry(encoder : M::RenderCommandEncoder, fragment : Graphics::Draw2DStage,
-                                              blend : Graphics::DirectBlend, positions : Buffer, uvs : Buffer) : Nil
+                                              blend : Graphics::DirectBlend, positions : Buffer, positions_offset : UInt64,
+                                              uvs : Buffer, uvs_offset : UInt64) : Nil
       pipeline_key = {fragment, blend}
       unless pipeline_key == @bound_pipeline_2d
         encoder.set_render_pipeline_state(pipeline_2d(@active_format, fragment, blend))
         @bound_pipeline_2d = pipeline_key
       end
-      unless positions.same?(@bound_positions_2d)
-        encoder.set_vertex_buffer_offset_at_index(positions.handle, 0_u64, VERTEX_BUFFER_BASE_2D)
+      unless positions.same?(@bound_positions_2d) && positions_offset == @bound_positions_offset_2d
+        encoder.set_vertex_buffer_offset_at_index(positions.handle, positions_offset, VERTEX_BUFFER_BASE_2D)
         @bound_positions_2d = positions
+        @bound_positions_offset_2d = positions_offset
       end
-      unless uvs.same?(@bound_uvs_2d)
-        encoder.set_vertex_buffer_offset_at_index(uvs.handle, 0_u64, VERTEX_BUFFER_BASE_2D + 1)
+      unless uvs.same?(@bound_uvs_2d) && uvs_offset == @bound_uvs_offset_2d
+        encoder.set_vertex_buffer_offset_at_index(uvs.handle, uvs_offset, VERTEX_BUFFER_BASE_2D + 1)
         @bound_uvs_2d = uvs
+        @bound_uvs_offset_2d = uvs_offset
       end
     end
 
-    private def bind_2d_params(encoder : M::RenderCommandEncoder, params : Bytes, default_params : Bool) : Nil
+    private def bind_2d_params(encoder : M::RenderCommandEncoder, params : Bytes, stable_params : Bool) : Nil
       return if params.empty?
-      if default_params
-        unless @bound_default_params_2d
+      if stable_params
+        ptr = params.to_unsafe
+        sz = params.size
+        unless @bound_params_2d_ptr == ptr && @bound_params_2d_size == sz
           encoder.fragment_bytes(params, PARAMS_BINDING_2D)
-          @bound_default_params_2d = true
+          @bound_params_2d_ptr = ptr
+          @bound_params_2d_size = sz
         end
       else
         encoder.fragment_bytes(params, PARAMS_BINDING_2D)
-        @bound_default_params_2d = false
+        @bound_params_2d_ptr = nil
+        @bound_params_2d_size = 0
       end
     end
 
@@ -570,13 +630,16 @@ module Garnet::Metal::Execution
     private def reset_2d_bindings : Nil
       @bound_pipeline_2d = nil
       @bound_positions_2d = nil
+      @bound_positions_offset_2d = 0_u64
       @bound_uvs_2d = nil
+      @bound_uvs_offset_2d = 0_u64
       @bound_tex_2d = nil
       @bound_mask_2d = nil
       @bound_tint_2d = nil
       @bound_aux_2d = nil
       @bound_sampler_2d = nil
-      @bound_default_params_2d = false
+      @bound_params_2d_ptr = nil
+      @bound_params_2d_size = 0
     end
 
     def end_render
@@ -588,6 +651,10 @@ module Garnet::Metal::Execution
           finish_encoder(encoder)
           command = @command.not_nil!
           @command = nil
+          if buffer = @active_transient_buffer
+            @active_transient_buffer = nil
+            @transient_pool << {command, buffer}
+          end
           complete(command)
         ensure
           abort_render
@@ -602,6 +669,10 @@ module Garnet::Metal::Execution
         @command.try(&.close)
         @encoder = nil
         @command = nil
+        if buffer = @active_transient_buffer
+          @active_transient_buffer = nil
+          @transient_pool << {nil, buffer}
+        end
         @active_output = nil
         reset_2d_bindings
         drop_open_timing
@@ -660,6 +731,14 @@ module Garnet::Metal::Execution
       end
     end
 
+    # Native `id<MTLCommandQueue>` used by this device so external window
+    # presenters can encode presentation passes on the same queue in strict
+    # GPU execution order with zero cross-queue data races.
+    def command_queue_handle : Void*
+      check
+      @queue.to_unsafe
+    end
+
     def close
       M.autoreleasepool do
         return if closed?
@@ -668,7 +747,13 @@ module Garnet::Metal::Execution
         @pending.last?.try(&.wait_until_completed)
         @pending.each(&.close)
         @pending.clear
+        @presents.each(&.close)
         @presents.clear
+        @active_transient_buffer.try(&.close)
+        @active_transient_buffer = nil
+        @transient_pool.each(&.[1].close)
+        @transient_pool.clear
+        @transient_buffer_bytes = 0_i64
         close_timing
         @pipelines.each_value(&.close)
         @compute_pipelines.each_value(&.close)
@@ -819,21 +904,64 @@ module Garnet::Metal::Execution
 
     # Drops finished command buffers and reports any that failed.
     private def settle : Nil
-      while command = @pending.first?
-        status = command.status
-        break unless status.completed? || status.error?
-        @pending.shift
-        begin
-          # A command buffer owns its bound resources. Resolve timestamps
-          # while it is valid, then release it without waiting for the GC.
-          resolve_timings unless @timed.empty?
-          raise Graphics::BackendError.new("Metal submission failed") if status.error?
-          @gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
-        ensure
-          command.close
+      M.autoreleasepool do
+        while command = @pending.first?
+          status = command.status
+          break unless status.completed? || status.error?
+          begin
+            # A command buffer owns its bound resources. Resolve timestamps
+            # while it is valid, then release it without waiting for the GC.
+            resolve_timings unless @timed.empty?
+            raise Graphics::BackendError.new("Metal submission failed") if status.error?
+            @gpu_seconds += {command.gpu_end_time - command.gpu_start_time, 0.0}.max
+          ensure
+            # Keep the command pending until both GPU time and pass counters
+            # have been read. The timing resolver may drop its last reference.
+            @pending.shift
+            release_transient_for(command)
+            close_if_unused(command)
+          end
         end
       end
-      resolve_timings unless @timed.empty?
+    end
+
+    private def release_transient_for(command : M::CommandBuffer) : Nil
+      i = 0
+      while i < @transient_pool.size
+        if @transient_pool[i][0].same?(command)
+          @transient_pool[i] = {nil, @transient_pool[i][1]}
+        end
+        i += 1
+      end
+      j = 0
+      while j < @uniform_ring_3d.size
+        buf, cap, last = @uniform_ring_3d[j]
+        if last.same?(command)
+          @uniform_ring_3d[j] = {buf, cap, nil}
+        end
+        j += 1
+      end
+      # Trim excess idle transient buffers (keep at most 2 idle buffers).
+      idle = 0
+      @transient_pool.reject! do |entry|
+        if entry[0].nil?
+          idle += 1
+          if idle > 2
+            discard_transient(entry[1])
+            true
+          else
+            false
+          end
+        else
+          false
+        end
+      end
+    end
+
+    private def close_if_unused(command : M::CommandBuffer) : Nil
+      return if timed_holding?(command)
+      return if @presents.any?(&.same?(command))
+      command.close
     end
 
     # Keeps at most `frames` presentations queued ahead of the GPU.
@@ -842,6 +970,7 @@ module Garnet::Metal::Execution
       while @presents.size > frames
         previous = @presents.shift
         previous.wait_until_completed unless previous.closed?
+        close_if_unused(previous) unless @pending.any?(&.same?(previous))
       end
     end
 
