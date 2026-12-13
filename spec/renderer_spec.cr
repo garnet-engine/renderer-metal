@@ -356,4 +356,109 @@ describe "Metal 3D multisampling" do
       renderer.close
     end
   end
+
+  it "accounts for 16 KiB Metal buffer pages and queues ephemeral 2D batch streams for release" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      mat = G::Material.new(G::TextureRegion.new(G::Drawing.white), tint: Garnet::Color::WHITE)
+      drawing = G::Drawing.record do |canvas|
+        4.times do |i|
+          canvas.save do
+            canvas.translate(i * 4_f32, 0_f32)
+            canvas.scale(3_f32, 3_f32)
+            canvas.draw_mesh(G::Drawing::QUAD, mat)
+          end
+        end
+      end
+      renderer.render(drawing, G::RenderTarget.new(32, 32), samples: 1)
+      # 3 ephemeral streams (positions, uvs, indices) from DrawBatcher2D are queued for release
+      # and accounted for at Metal's 16 KiB page granularity.
+      renderer.pending_releases.should eq(3)
+      renderer.cached_resource_bytes.should be >= 3_i64 * 16_384_i64
+    ensure
+      renderer.close
+    end
+  end
+
+  it "pre-decodes uncached 3D textures through parallel_for including padded row strides" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      batches = [] of Int32
+      renderer.parallel_for = ->(count : Int32, body : Proc(Int32, Nil)) do
+        batches << count
+        count.times { |idx| body.call(idx) }
+      end
+
+      # Build two distinct textures: one tightly packed (64x4) and one with padded row_stride (4x4, stride 24)
+      packed_pixels = Bytes.new(64 * 4 * 4)
+      (64 * 4).times do |i|
+        packed_pixels[i * 4] = 255_u8
+        packed_pixels[i * 4 + 3] = 255_u8
+      end
+      red_tex = G::Texture.new(G::Image.new(64, 4, packed_pixels), mipmaps: true)
+
+      padded_stride = 24
+      padded_pixels = Bytes.new(padded_stride * 4, 0_u8)
+      4.times do |y|
+        4.times do |x|
+          off = y * padded_stride + x * 4
+          padded_pixels[off + 1] = 255_u8
+          padded_pixels[off + 3] = 255_u8
+        end
+      end
+      green_tex = G::Texture.new(G::Image.new(4, 4, padded_pixels, row_stride: padded_stride))
+
+      matrix = Garnet::Math::Mat4
+      ortho = matrix.orthographic(4_f32, 2_f32, 0.1_f32, 10_f32)
+      left = G::Draw3D.new(G::Mesh3D::PLANE, matrix.identity.translate(-1_f32, 0_f32, -2_f32),
+        material: G::Material3D.new(texture: red_tex, unlit: true))
+      right = G::Draw3D.new(G::Mesh3D::PLANE, matrix.identity.translate(1_f32, 0_f32, -2_f32),
+        material: G::Material3D.new(texture: green_tex, unlit: true))
+      target = G::RenderTarget.new(64, 32)
+
+      img = renderer.readback(renderer.render_3d([left, right], target, ortho))
+      batches.should eq([2])
+      pixel(img, 16, 16)[0].should be > 200_u8
+      pixel(img, 16, 16)[1].should eq(0_u8)
+      pixel(img, 48, 16)[1].should be > 200_u8
+      pixel(img, 48, 16)[0].should eq(0_u8)
+
+      # Second frame finds both textures cached and skips parallel_for
+      renderer.render_3d([left, right], target, ortho)
+      batches.should eq([2])
+    ensure
+      renderer.close
+    end
+  end
+
+  it "aborts parallel 3D texture prewarm immediately when request_abort is called" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      batches = 0
+      renderer.parallel_for = ->(count : Int32, body : Proc(Int32, Nil)) do
+        batches += 1
+        renderer.request_abort
+        count.times { |idx| body.call(idx) }
+      end
+
+      matrix = Garnet::Math::Mat4
+      ortho = matrix.orthographic(4_f32, 2_f32, 0.1_f32, 10_f32)
+      draws = (0...8).map do |index|
+        pixels = Bytes.new(4 * 4 * 4, 255_u8)
+        tex = G::Texture.new(G::Image.new(4, 4, pixels))
+        G::Draw3D.new(G::Mesh3D::PLANE, matrix.identity.translate(index.to_f32 * 0.2_f32, 0_f32, -2_f32),
+          material: G::Material3D.new(texture: tex, unlit: true))
+      end
+      target = G::RenderTarget.new(32, 32)
+
+      expect_raises(Garnet::Metal::AbortedError) do
+        renderer.render_3d(draws, target, ortho)
+      end
+      renderer.aborted?.should be_true
+      # Only the first batch started before abort stopped the loop (not all 8 textures)
+      batches.should eq(1)
+    ensure
+      renderer.close
+    end
+  end
 end
