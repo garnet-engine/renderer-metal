@@ -170,7 +170,7 @@ module Garnet::Metal
                 tangents: !mesh.tangents.nil?, instance_buffer: use_instance_buffer)
               offset = align_3d(staged)
               staged.write(block)
-              parameter_offset = if output.color? && (material.program || material.vertex) && (values = material.parameters)
+              parameter_offset = if (material.vertex || (output.color? && debug_view.lit? && material.program)) && (values = material.parameters)
                                    at = align_3d(staged)
                                    values.with_bytes { |bytes| staged.write(bytes) }
                                    at
@@ -211,9 +211,9 @@ module Garnet::Metal
               reflection_probe: refl_probe_tex.handle, cluster_grid: cluster_grid_tex.handle)
             prepared.each_with_index do |(batch, streams, indices, texture, maps, offset, parameter_offset, instance_offset, morph_tex), i|
               next if (phase == 0) != (i < split)
-              # Debug views shade every batch with the built-in program.
+              # Auxiliary passes replace shading but keep the material silhouette.
               program = output.color? && debug_view.lit? ? batch.draw.material.program : nil
-              vertex = output.color? && debug_view.lit? ? batch.draw.material.vertex : nil
+              vertex = batch.draw.material.vertex
               buffer = uniform_buffer.not_nil!
               @device.draw_3d(encoder, batch, @device.shader_3d(program, target.format, samples, vertex: vertex), streams, indices, texture.handle, maps,
                 prepare(Graphics::Drawing.white).handle,
