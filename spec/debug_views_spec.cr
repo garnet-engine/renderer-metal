@@ -1,4 +1,5 @@
 require "spec"
+require "garnet-graphics-testing/vertex_shift"
 require "../src/garnet-renderer-metal"
 require "./fixtures/*"
 
@@ -38,6 +39,21 @@ private def with_renderer(&)
 end
 
 describe "Metal debug views" do
+  it "keeps per-draw vertex offsets in debug and auxiliary passes" do
+    renderer = Garnet::Metal::Renderer.new
+    begin
+      Garnet::Graphics::Testing.vertex_shift_frames.each do |pass, frame|
+        image = renderer.readback(renderer.render(frame))
+        pixels = image.pixels.to_a
+        clear = pixels[0, 4]
+        covered = [4, 16, 28].map { |x| pixels[16 * image.row_stride + x * 4, 4] != clear }
+        covered.should eq([true, false, true]), "#{pass} coverage was #{covered}"
+      end
+    ensure
+      renderer.close
+    end
+  end
+
   it "shades an up-facing plane with its world-space normal" do
     with_renderer do |renderer|
       draws = [G::Draw3D.new(UP_QUAD, Mat4.identity, material: G::Material3D.new(tint: Garnet::Color.new(0.2_f32, 0.1_f32, 0.9_f32)))]

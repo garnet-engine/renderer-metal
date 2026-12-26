@@ -76,11 +76,16 @@ verification fixture for 3D scenery and a depth-tested 2D character.
 
 `Frame3D#debug_view` (see the [shared contract](../graphics/README.md#debug-views-and-gpu-timings))
 changes only the main scene pass; shadow, depth and mask passes render as
-usual. Every batch then draws with the built-in mesh program, ignoring
+usual. Every batch then draws with the built-in mesh fragment shader, ignoring
 custom `Fragment3D` programs. `Wireframe` sets the encoder's triangle fill
 mode to `MTLTriangleFillModeLines`. `Overdraw` draws with the additive
 pipeline (ONE, ONE) and a depth state that always passes and never writes,
 so each layer adds to the pixel.
+
+Custom `Vertex3D` shaders and their per-draw parameters run in debug views,
+shadow and camera depth, outline masks, normal/roughness and velocity passes.
+This keeps their silhouettes aligned with the lit image. Motion vectors still
+depend on the current and previous clip positions supplied by the shader.
 
 `renderer.gpu_timings` returns the renderer's `Graphics::GPUTimings`. While
 `enabled?` is false nothing is measured. Once it is on, every render pass is
