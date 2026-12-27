@@ -114,6 +114,27 @@ describe "Metal debug views" do
 end
 
 describe "Metal GPU timings" do
+  it "keeps a nested preview separate from UI timings and subsequent scene draws" do
+    with_renderer do |renderer|
+      timings = renderer.gpu_timings.should_not be_nil
+      timings.enabled = true
+      frame = G::Frame3D.new([G::Draw3D.new(UP_QUAD)], top_down_camera, G::RenderTarget.new(16, 16))
+      frame.profile_label = "material.preview.17"
+      drawing = G::Drawing.record do |canvas|
+        canvas.draw_view(frame, Garnet::Math::Rect.new(0_f32, 0_f32, 16_f32, 16_f32))
+      end
+      6.times do
+        renderer.with_pass_hint("editor.ui") { renderer.readback(renderer.render(drawing, frame.target, samples: 1)) }
+      end
+      _, passes = timings.snapshot
+      passes.count(&.name.==("material.preview.17")).should eq(1)
+      passes.map(&.name).should contain("2d")
+      frame.profile_label = nil
+      6.times { renderer.readback(renderer.render(frame)) }
+      timings.latest.map(&.name).should eq(["scene"])
+    end
+  end
+
   it "times the scene pass once enabled" do
     with_renderer do |renderer|
       timings = renderer.gpu_timings.should_not be_nil
@@ -136,6 +157,9 @@ describe "Metal GPU timings" do
       6.times { renderer.readback(renderer.render(frame)) }
       names = timings.latest.map(&.name)
       names.should eq(["scene", "ssao", "edges", "scene"])
+      frame.profile_label = "material.preview.18"
+      6.times { renderer.readback(renderer.render(frame)) }
+      timings.latest.map(&.name).should eq(["material.preview.18", "ssao", "edges", "material.preview.18"])
       timings.latest.all? { |pass| pass.milliseconds >= 0 }.should be_true
     end
   end

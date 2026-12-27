@@ -43,7 +43,7 @@ module Garnet::Metal
         ssao: frame.ssao.try { |ssao| {ssao, frame.inverse_view_projection} },
         clip_plane: frame.clip_plane_uniform, flip_cull: frame.flip_cull?,
         cascade_shadow: cascades, destination: destination, msaa: frame.msaa, debug_view: frame.debug_view,
-        pass_name: @timed_pass || pass_name_3d(frame),
+        pass_name: @timed_pass || frame.profile_label || pass_name_3d(frame),
         previous_view_projection: frame.previous_view_projection,
         probe_volume: frame.probe_volume,
         reflection_probe: frame.active_reflection_probe,

@@ -92,6 +92,13 @@ depend on the current and previous clip positions supplied by the shader.
 named after what it draws: `shadow`, `reflection`, `scene`, `ssao`, `edges`,
 `outline` and `2d`.
 
+Set `frame.profile_label` on a color view before submission to identify
+its mesh work separately from other views in the same frame. For example,
+`"material.preview.17"` can identify a single preview run. SSAO and edge
+lines keep their own names. Read `number, passes = timings.snapshot` and
+sum matching entries within one resolved frame if the view draws in
+multiple phases. A new label for each run keeps delayed results distinct.
+
 - On GPUs that sample timestamps at stage boundaries (Apple silicon), a
   `MTLCounterSampleBuffer` records the start of each pass's vertex stage and
   the end of its fragment stage.
