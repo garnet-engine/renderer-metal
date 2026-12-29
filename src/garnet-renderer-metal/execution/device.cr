@@ -373,10 +373,11 @@ module Garnet::Metal::Execution
       M::PixelFormat.new((ASTC_SRGB[index] + (srgb ? 0 : 18)).to_u64)
     end
 
-    def dynamic_texture(width : Int32, height : Int32, srgb : Bool, levels = 1) : Texture
+    def dynamic_texture(width : Int32, height : Int32, srgb : Bool, levels = 1, *, format : Graphics::ColorFormat = Graphics::ColorFormat::RGBA8) : Texture
       M.autoreleasepool do
         check
-        make_texture(width, height, srgb, false, levels: levels)
+        cf = (format == Graphics::ColorFormat::RGBA8) ? nil : format
+        make_texture(width, height, srgb, false, color_format: cf, levels: levels)
       end
     end
 
@@ -394,16 +395,17 @@ module Garnet::Metal::Execution
       end
     end
 
-    def update_texture(texture : Texture, bytes : Bytes, x : Int32, y : Int32, width : Int32, height : Int32) : Nil
+    def update_texture(texture : Texture, bytes : Bytes, x : Int32, y : Int32, width : Int32, height : Int32, *, bytes_per_pixel : Int32 = 4) : Nil
       M.autoreleasepool do
         check_resource(texture)
-        row = (width * 4 + 255) & ~255
+        row_bytes = width * bytes_per_pixel
+        row = (row_bytes + 255) & ~255
         staging = @device.new_buffer((row * height).to_u64)
         begin
-          if row == width * 4
+          if row == row_bytes
             staging.write(bytes, 0)
           else
-            height.times { |row_y| staging.write(bytes[row_y * width * 4, width * 4], row_y * row) }
+            height.times { |row_y| staging.write(bytes[row_y * row_bytes, row_bytes], row_y * row) }
           end
           blit do |encoder|
             encoder.copy_from_buffer_source_offset_source_bytes_per_row_source_bytes_per_image_source_size_to_texture_destination_slice_destination_level_destination_origin(
