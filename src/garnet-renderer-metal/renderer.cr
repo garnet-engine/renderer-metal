@@ -467,6 +467,7 @@ module Garnet::Metal
     def collect
       check
       @device.settle_completed
+      release_cycle { }
       @textures.reject! do |key, entry|
         dead = entry.source.value.nil?
         if dead
@@ -508,6 +509,16 @@ module Garnet::Metal
     private def destroy_transient(texture : Graphics::Texture) : Nil
       prepare(texture).handle.close
       nil
+    end
+
+    private def release_untracked_texture(value) : Bool
+      return false unless value.is_a?(Graphics::TextureResource)
+      source = value.source
+      return false unless source.is_a?(TextureSource)
+      native = source.native
+      return false unless native.device.same?(@device)
+      native.handle.close
+      true
     end
 
     # Reports whether `#close` has run.
@@ -585,7 +596,7 @@ module Garnet::Metal
       native = if entry && entry.source.value.try(&.same?(resource))
                  entry.native
                else
-                 created = track(@device.dynamic_texture(info.width, info.height, info.color_space.srgb?, resource.mip_levels), info)
+                 created = track(@device.dynamic_texture(info.width, info.height, info.color_space.srgb?, resource.mip_levels, format: info.format), info)
                  @textures[key] = TextureEntry.new(resource, created)
                  created
                end
@@ -593,7 +604,7 @@ module Garnet::Metal
       # Only the rectangles published since this copy (or the whole frame).
       native.stream_revision = source.stream.upload_since(native.stream_revision) do |pixels, rect|
         packed = Graphics::PixelUpload.region(info, pixels, rect).packed
-        @device.update_texture(native.handle, packed, rect.x, rect.y, rect.width, rect.height)
+        @device.update_texture(native.handle, packed, rect.x, rect.y, rect.width, rect.height, bytes_per_pixel: info.format.bytes_per_pixel)
       end
       native
     end
