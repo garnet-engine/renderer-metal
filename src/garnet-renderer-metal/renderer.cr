@@ -593,6 +593,31 @@ module Garnet::Metal
       key = Graphics.cache_key(resource)
       entry = @textures[key]?
       info = resource.info
+
+      if source.stream.has_iosurface?
+        existing = (entry && entry.source.value.try(&.same?(resource))) ? entry.native : nil
+        uploaded = existing ? existing.stream_revision : 0_u64
+        replaced : NativeTexture? = nil
+        new_rev = source.stream.iosurface_since(uploaded) do |io_surface, plane|
+          wrapped = @device.iosurface_texture(io_surface, plane, info.width, info.height, info.color_space.srgb?, format: info.format)
+          existing.try(&.handle.close)
+          replaced = track(wrapped, info)
+        end
+        native = if rep = replaced
+                   rep.stream_revision = new_rev
+                   @textures[key] = TextureEntry.new(resource, rep)
+                   rep
+                 elsif ex = existing
+                   ex
+                 else
+                   created = track(@device.dynamic_texture(info.width, info.height, info.color_space.srgb?, resource.mip_levels, format: info.format), info)
+                   @textures[key] = TextureEntry.new(resource, created)
+                   created
+                 end
+        cache_texture(resource)
+        return native
+      end
+
       native = if entry && entry.source.value.try(&.same?(resource))
                  entry.native
                else

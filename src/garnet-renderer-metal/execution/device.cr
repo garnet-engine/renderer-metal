@@ -381,6 +381,31 @@ module Garnet::Metal::Execution
       end
     end
 
+    def iosurface_texture(io_surface : Pointer(Void), plane : Int32, width : Int32, height : Int32, srgb : Bool, *, format : Graphics::ColorFormat = Graphics::ColorFormat::RGBA8) : Texture
+      M.autoreleasepool do
+        check
+        raise ArgumentError.new("Texture extent exceeds Metal baseline limit") unless 0 < width <= 16384 && 0 < height <= 16384
+        descriptor = M::TextureDescriptor.new
+        descriptor.texture_type = M::TextureType::Type2D
+        descriptor.width = width.to_u64
+        descriptor.height = height.to_u64
+        descriptor.pixel_format = if format != Graphics::ColorFormat::RGBA8
+                                    Device.color_pixel_format(format)
+                                  elsif srgb
+                                    M::PixelFormat::RGBA8Unorm_sRGB
+                                  else
+                                    M::PixelFormat::RGBA8Unorm
+                                  end
+        descriptor.mipmap_level_count = 1_u64
+        descriptor.storage_mode = M::StorageMode::Shared
+        descriptor.usage = M::TextureUsage::ShaderRead
+        surf = M::IOSurface.from_native(io_surface, owned: false) || raise Graphics::Error.new("Null IOSurface pointer")
+        tex = @device.new_texture_with_descriptor_iosurface_plane(descriptor, surf, plane.to_u64) ||
+              raise Graphics::Error.new("Failed to wrap IOSurface plane #{plane} as Metal texture")
+        Texture.new(self, tex, width, height, 1)
+      end
+    end
+
     def copy_dynamic(texture : Texture, srgb : Bool) : Texture
       M.autoreleasepool do
         check_resource(texture)
